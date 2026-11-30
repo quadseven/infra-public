@@ -472,6 +472,12 @@ def scan(
                 continue  # hunk headers carry line numbers and pre-image context, never added content
             if line.startswith("-"):
                 continue  # a removal is a scrub; never block it
+            if line.startswith(" "):
+                # Unchanged context: `git diff -U0` has none, but a saved
+                # `gh pr diff` (--diff-file) carries three lines around every
+                # hunk. They repeat what the base already holds, so scanning
+                # them blocked any PR that edited next to an existing line.
+                continue
             if line.startswith(("rename from ", "copy from ")):
                 continue  # the OLD name of a renamed file: also a scrub
             if line.startswith("diff --git "):
