@@ -288,6 +288,19 @@ class DiffSemantics(unittest.TestCase):
                 "+completely clean addition\n")
         self.assertEqual(hits(text, diff_mode=True), [])
 
+    def test_unchanged_context_line_is_not_scanned(self):
+        # A saved `gh pr diff` carries unchanged context around each hunk. It
+        # repeats what the base already holds, so it must not block the PR;
+        # the added line beside it is still scanned.
+        text = ("@@ -10,3 +10,4 @@\n"
+                " the old host was 10.1.2.3 here\n"  # leak-guard-allow: fixture
+                "+completely clean addition\n")
+        self.assertEqual(hits(text, diff_mode=True), [])
+        leaking = text + "+the new host is 10.1.2.4\n"  # leak-guard-allow: fixture
+        found = hits(leaking, diff_mode=True)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(":4 ", found[0])
+
     def test_markdown_bullet_is_scanned_in_text_mode(self):
         # The same leading `-` that means "removal" in a diff means "bullet" in
         # a PR body, and most of the leaks this guard exists for were prose.
