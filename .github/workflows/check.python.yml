@@ -42,6 +42,11 @@ on:
         required: false
         type: string
         default: ""
+      uv-version:
+        description: "uv version passed to setup-uv as `version:`, an exact version such as 0.11.30. The default pins uv so setup-uv never resolves latest. Empty = setup-uv reads the project's uv.toml / pyproject.toml, then falls back to latest."
+        required: false
+        type: string
+        default: "0.11.30"
       submodules:
         description: "Fetch git submodules on checkout. Off by default - most callers' test suites need no submodule content, and turning this on unconditionally would silently start pulling arbitrary external repos into every job that calls this workflow. Set true only when the suite reads a submodule's checked-out files directly."
         required: false
@@ -132,8 +137,15 @@ jobs:
         # (grug-rule:subprocess-no-timeout). 5 min is far above the normal
         # few-seconds install + cache restore.
         timeout-minutes: 5
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8
+        # v10.4.0, not v8: v8 reads the uv version manifest once, from one
+        # URL, with a 5 s timeout and no retry, so one dropped request failed
+        # the job with `fetch failed` (infra-public#216). v10.4.0 tries the
+        # Astral mirror 3 times with backoff, then the GitHub copy.
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
+          # An exact version skips the `latest` lookup, and setup-uv stops
+          # reading the manifest once it reaches this version.
+          version: ${{ inputs.uv-version }}
           # Cache uv's download/wheel store across runs, keyed on the caller's
           # dependency files under working-directory. Pure speedup: uv still
           # resolves authoritatively from the lockfile/pyproject, so a cache

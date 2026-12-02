@@ -30,7 +30,7 @@ names the test files under `.github/scripts/` that exercise its text.
 | [`build.container-multiarch.yml`](#buildcontainer-multiarchyml) | `canary.ship-python.yml` | - |
 | [`build.container.yml`](#buildcontaineryml) | `canary.build-container.yml` | - |
 | [`check.issue-close-completeness.yml`](#checkissue-close-completenessyml) | - | `parse.test.js`, `workflow.test.js` |
-| [`check.python.yml`](#checkpythonyml) | `canary.ship-python.yml`, `check.spark-cave.yml` | `workflow_hygiene_test.py` |
+| [`check.python.yml`](#checkpythonyml) | `canary.ship-python.yml`, `check.spark-cave.yml` | `check_python_uv_pin_test.py`, `workflow_hygiene_test.py` |
 | [`check.rust.yml`](#checkrustyml) | `canary.check-rust.yml` | - |
 | [`deploy.k8s.yml`](#deployk8syml) | - | `deploy_k8s_steps_test.py` |
 | [`deploy.pages.yml`](#deploypagesyml) | `canary.deploy-pages.yml` | - |
@@ -277,7 +277,7 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/close-com
 
 _reusable - Python check (ruff + pytest). Source: [`.github/workflows/check.python.yml`](../.github/workflows/check.python.yml).
 
-Run on PRs by: `canary.ship-python.yml`, `check.spark-cave.yml`. Tested by: `.github/scripts/workflow_hygiene_test.py`.
+Run on PRs by: `canary.ship-python.yml`, `check.spark-cave.yml`. Tested by: `.github/scripts/check_python_uv_pin_test.py`, `.github/scripts/workflow_hygiene_test.py`.
 
 ### Inputs
 
@@ -286,6 +286,7 @@ Run on PRs by: `canary.ship-python.yml`, `check.spark-cave.yml`. Tested by: `.gi
 | `runner` | string | no | `ubuntu-latest` | Runner label/pool (caller picks per tier policy). e.g. ubuntu-latest (public) or an ARC pool. |
 | `working-directory` | string | no | `.` | Directory to run install/lint/test in (the Python project root). |
 | `python-version` | string | no | ` ` | Optional Python version override (sets UV_PYTHON). Empty = use the project's .python-version / pyproject. |
+| `uv-version` | string | no | `0.11.30` | uv version passed to setup-uv as `version:`, an exact version such as 0.11.30. The default pins uv so setup-uv never resolves latest. Empty = setup-uv reads the project's uv.toml / pyproject.toml, then falls back to latest. |
 | `submodules` | boolean | no | `false` | Fetch git submodules on checkout. Off by default - most callers' test suites need no submodule content, and turning this on unconditionally would silently start pulling arbitrary external repos into every job that calls this workflow. Set true only when the suite reads a submodule's checked-out files directly. |
 | `install-cmd` | string | no | `uv sync --frozen` | Dependency install command. Run as a shell command (caller-controlled by design) - do NOT forward untrusted data (PR titles, etc.) into it. |
 | `ruff` | boolean | no | `true` | Run `ruff check` + `ruff format --check`. |
