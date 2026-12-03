@@ -164,19 +164,11 @@ jobs:
           cat > ../pr-body.txt <<'EOF'
           ## Why
 
-          This repo's AGENTS.md/CLAUDE.md have drifted from the canonical
-          public-repo policy at quadseven/infra-public/templates/public-repo/.
-          Those two files encode what may never be written into
-          a public repo's issues, PRs, comments, or code - keeping every
-          public repo on the same copy, rather than a hand-maintained
-          duplicate, is the whole point of this sync workflow.
+          This repo's AGENTS.md/CLAUDE.md have drifted from the canonical public-repo policy at quadseven/infra-public/templates/public-repo/. Those two files encode what may never be written into a public repo's issues, PRs, comments, or code - keeping every public repo on the same copy, rather than a hand-maintained duplicate, is the whole point of this sync workflow.
 
           ## What
 
-          Replaces the synced part of this repo's root AGENTS.md and CLAUDE.md
-          with the current canonical text. The synced part is everything above
-          a `<!-- repo-specific below -->` line, or the whole file if it has no
-          such line. Anything from that line down is kept as it is.
+          Replaces the synced part of this repo's root AGENTS.md and CLAUDE.md with the current canonical text. The synced part is everything above a `<!-- repo-specific below -->` line, or the whole file if it has no such line. Anything from that line down is kept as it is.
 
           ## Acceptance criteria
 
