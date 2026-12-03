@@ -43,12 +43,13 @@ function workspace() {
 }
 
 async function run(issue, { existingComments = [] } = {}) {
-  const calls = { update: [], createComment: [], info: [], warning: [] };
+  const calls = { update: [], createComment: [], addLabels: [], info: [], warning: [] };
   const github = {
     rest: {
       issues: {
         update: async (a) => calls.update.push(a),
         createComment: async (a) => calls.createComment.push(a),
+        addLabels: async (a) => calls.addLabels.push(a),
         listComments: async () => existingComments,
       },
     },
@@ -100,40 +101,39 @@ test("open items reopen the issue and list them", async () => {
   assert.match(c.createComment[0].body, /still open/);
 });
 
-test("no criteria: NOT reopened, one note posted, and it is a warning not a pass", async () => {
+// No criteria: the close is marked with a label, not a comment. Every comment
+// emails the owner, and on 2026-12-03 this note was 50 of 578 infra comments in
+// a day while saying only "nothing was verified". A label is searchable
+// (label:closed-unverified) and sends no email.
+test("no criteria: NOT reopened, labelled closed-unverified, no comment, a warning", async () => {
   const c = await run(issue("## What\n\nProse only, no checkboxes.\n"));
   assert.equal(c.update.length, 0, "must not reopen");
-  assert.equal(c.createComment.length, 1);
-  assert.match(c.createComment[0].body, /no acceptance criteria to verify/);
-  assert.match(c.createComment[0].body, /close-completeness:no-criteria/);
+  assert.equal(c.createComment.length, 0, "must not email");
+  assert.equal(c.addLabels.length, 1);
+  assert.deepEqual(c.addLabels[0].labels, ["closed-unverified"]);
+  assert.equal(c.addLabels[0].issue_number, 7);
   assert.equal(c.warning.length, 1);
 });
 
-test("no criteria on an empty body is noted too", async () => {
+test("no criteria on an empty body is labelled too", async () => {
   const c = await run(issue(null));
-  assert.equal(c.createComment.length, 1);
-});
-
-test("no criteria: an existing note is not duplicated", async () => {
-  const c = await run(issue("Prose."), {
-    existingComments: [{ body: "<!-- close-completeness:no-criteria -->\nearlier note" }],
-  });
+  assert.equal(c.addLabels.length, 1);
   assert.equal(c.createComment.length, 0);
-  assert.equal(c.update.length, 0);
 });
 
-test("no criteria: an unrelated earlier comment does not suppress the note", async () => {
-  const c = await run(issue("Prose."), { existingComments: [{ body: "looks good to me" }] });
-  assert.equal(c.createComment.length, 1);
+test("no criteria: an issue already labelled closed-unverified is left alone", async () => {
+  const c = await run(issue("Prose.", { labels: [{ name: "closed-unverified" }] }));
+  assert.equal(c.addLabels.length + c.createComment.length + c.update.length, 0);
 });
 
 test("checkboxes only under Out of scope still count as no criteria", async () => {
   const c = await run(issue("Prose.\n\n## Out of scope\n\n- [x] later\n"));
-  assert.equal(c.createComment.length, 1);
+  assert.equal(c.addLabels.length, 1);
+  assert.equal(c.createComment.length, 0);
   assert.equal(c.update.length, 0);
 });
 
 test("a missing state_reason (older payloads) is treated as completed", async () => {
   const c = await run(issue("Prose.", { state_reason: null }));
-  assert.equal(c.createComment.length, 1);
+  assert.equal(c.addLabels.length, 1);
 });
