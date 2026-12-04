@@ -260,8 +260,16 @@ test("the no-criteria note carries its marker and says nothing was verified", ()
 });
 
 test("hasNoCriteriaNote finds the marker and ignores everything else", () => {
-  assert.equal(hasNoCriteriaNote([{ body: noCriteriaNote() }]), true);
+  assert.equal(hasNoCriteriaNote([{ user: { login: "github-actions[bot]" }, body: noCriteriaNote() }]), true);
   assert.equal(hasNoCriteriaNote([{ body: "hello" }, { body: null }, {}]), false);
   assert.equal(hasNoCriteriaNote([]), false);
   assert.equal(hasNoCriteriaNote(undefined), false);
+});
+
+test("only the guard's own notes match, and only with the marker first", () => {
+  const quoted = { user: { login: "someone" }, body: noCriteriaNote() };
+  const inline = { user: { login: "github-actions[bot]" }, body: "see " + noCriteriaNote() };
+  const unsigned = { body: noCriteriaNote() };
+  assert.equal(hasNoCriteriaNote([quoted, inline, unsigned]), false);
+  assert.equal(hasNoCriteriaNote([quoted, { user: { login: "github-actions[bot]" }, body: noCriteriaNote() }]), true);
 });
