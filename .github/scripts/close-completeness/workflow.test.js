@@ -43,12 +43,13 @@ function workspace() {
 }
 
 async function run(issue, { existingComments = [] } = {}) {
-  const calls = { update: [], createComment: [], addLabels: [], info: [], warning: [] };
+  const calls = { update: [], createComment: [], updateComment: [], addLabels: [], info: [], warning: [] };
   const github = {
     rest: {
       issues: {
         update: async (a) => calls.update.push(a),
         createComment: async (a) => calls.createComment.push(a),
+        updateComment: async (a) => calls.updateComment.push(a),
         addLabels: async (a) => calls.addLabels.push(a),
         listComments: async () => existingComments,
       },
@@ -136,4 +137,62 @@ test("checkboxes only under Out of scope still count as no criteria", async () =
 test("a missing state_reason (older payloads) is treated as completed", async () => {
   const c = await run(issue("Prose.", { state_reason: null }));
   assert.equal(c.addLabels.length, 1);
+});
+
+// Regression: one issue was closed twice over a manual-only box and the guard
+// posted a fresh reopen comment each time.
+const BOT = { login: "github-actions[bot]" };
+const MANUAL = [
+  "## Acceptance criteria",
+  "",
+  "- [x] The rewrite is live on both profiles.",
+  "- [x] `profiles.yaml` carries it, and the test guards future Rex servers.",
+  "- [ ] The Rex app adds rex-crush.",
+  "",
+].join("\n");
+
+test("a second reopen edits the first note instead of posting another", async () => {
+  const first = await run(issue(MANUAL));
+  assert.equal(first.createComment.length, 1);
+  assert.match(first.createComment[0].body, /^<!-- close-completeness:reopened -->/);
+  assert.match(first.createComment[0].body, /Out of scope/);
+
+  const second = await run(issue(MANUAL), {
+    existingComments: [{ id: 41, body: "unrelated" }, { id: 42, user: BOT, body: first.createComment[0].body }],
+  });
+  assert.equal(second.update.length, 1, "still reopens");
+  assert.equal(second.createComment.length, 0, "no second comment");
+  assert.equal(second.updateComment.length, 1);
+  assert.equal(second.updateComment[0].comment_id, 42);
+  assert.match(second.updateComment[0].body, /\(reopen 2\)/);
+  assert.match(second.updateComment[0].body, /The Rex app adds rex-crush/);
+
+  const third = await run(issue(MANUAL), { existingComments: [{ id: 42, user: BOT, body: second.updateComment[0].body }] });
+  assert.equal(third.createComment.length, 0);
+  assert.match(third.updateComment[0].body, /\(reopen 3\)/);
+});
+
+test("a comment quoting the reopen note is never edited", async () => {
+  const first = await run(issue(MANUAL));
+  const quoted = { id: 43, user: { login: "someone" }, body: first.createComment[0].body };
+  const c = await run(issue(MANUAL), { existingComments: [quoted] });
+  assert.equal(c.updateComment.length, 0);
+  assert.equal(c.createComment.length, 1);
+});
+
+test("the manual-only box moved under Out of scope lets the close stand", async () => {
+  const body = MANUAL.replace("- [ ] The Rex app adds rex-crush.\n", "") +
+    "\n## Out of scope\n\n- [ ] The Rex app adds rex-crush (a manual app action no agent can take).\n";
+  const c = await run(issue(body));
+  assert.equal(c.update.length + c.createComment.length + c.updateComment.length, 0);
+});
+
+test("an ordinary unchecked item still reopens, even with an older no-criteria note", async () => {
+  const c = await run(issue("## Acceptance criteria\n\n- [ ] ordinary\n"), {
+    existingComments: [{ id: 5, user: BOT, body: "<!-- close-completeness:no-criteria -->\nold" }],
+  });
+  assert.equal(c.update.length, 1);
+  assert.equal(c.update[0].state, "open");
+  assert.equal(c.createComment.length, 1);
+  assert.equal(c.updateComment.length, 0);
 });

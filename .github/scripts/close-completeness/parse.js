@@ -231,6 +231,60 @@ function hasNoCriteriaNote(comments) {
   return (comments || []).some((c) => isGuardNote(c, NO_CRITERIA_MARKER));
 }
 
+const REOPEN_MARKER = "<!-- close-completeness:reopened -->";
+
+/**
+ * The note posted when the guard reopens a completed close that still has
+ * unchecked items. It carries a marker so a later reopen of the same issue
+ * edits this one comment instead of posting another (two completed closes
+ * of one issue over a manual-only box produced two reopen comments).
+ *
+ * The text names the way out for a box no agent can prove (a manual app
+ * action, a person's sign-in): move it under Out of scope with the reason,
+ * which the parser exempts, rather than closing again over it.
+ *
+ * @param {string[]} items the unchecked items
+ * @param {number} [count] how many times the guard has reopened this issue
+ * @returns {string}
+ */
+function reopenNote(items, count = 1) {
+  const list = (items || []).map((i) => `- [ ] ${i}`).join("\n");
+  const times = count > 1 ? ` (reopen ${count})` : "";
+  return (
+    `${REOPEN_MARKER}\n` +
+    `\ud83d\udea7 **Reopened by the close-completeness guard**${times} \u2014 closed as *completed* but still has ${(items || []).length} unchecked item(s):\n\n${list}\n\n` +
+    "Finish + check them, or close it **as \"not planned\"** / add a `force-close` label. " +
+    "A box nobody can prove from here (a manual app action, a person's sign-in) goes under `## Out of scope` with the reason, " +
+    "or the ticket stays open with `awaiting-live-check`; closing again over it only reopens it again. " +
+    "Exempt sections (Out of scope / Blocked by / Reverse-if-wrong / Candidate / Further notes) are not counted. " +
+    "A later reopen edits this comment rather than adding another."
+  );
+}
+
+/**
+ * The guard's earlier reopen note on this issue, if any, so a repeat reopen
+ * updates it in place.
+ *
+ * @param {Array<{id?: number, body?: string}>} comments
+ * @returns {{id?: number, body?: string} | undefined}
+ */
+function findReopenNote(comments) {
+  return (comments || []).find((c) => isGuardNote(c, REOPEN_MARKER));
+}
+
+/**
+ * The reopen count recorded in an earlier note: 1 for a note with no count,
+ * 0 when there is no note.
+ *
+ * @param {{body?: string} | undefined} note
+ * @returns {number}
+ */
+function reopenCount(note) {
+  if (!note) return 0;
+  const m = /\(reopen (\d+)\)/.exec(note.body || "");
+  return m ? Number(m[1]) : 1;
+}
+
 module.exports = {
   GUARD_LOGIN,
   isGuardNote,
@@ -240,4 +294,8 @@ module.exports = {
   noCriteriaNote,
   hasNoCriteriaNote,
   NO_CRITERIA_MARKER,
+  reopenNote,
+  findReopenNote,
+  reopenCount,
+  REOPEN_MARKER,
 };

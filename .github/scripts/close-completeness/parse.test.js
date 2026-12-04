@@ -273,3 +273,31 @@ test("only the guard's own notes match, and only with the marker first", () => {
   assert.equal(hasNoCriteriaNote([quoted, inline, unsigned]), false);
   assert.equal(hasNoCriteriaNote([quoted, { user: { login: "github-actions[bot]" }, body: noCriteriaNote() }]), true);
 });
+
+const { reopenNote, findReopenNote, reopenCount, REOPEN_MARKER } = require("./parse.js");
+
+test("the reopen note carries its marker, lists the items and names the way out", () => {
+  const note = reopenNote(["a", "b"]);
+  assert.ok(note.startsWith(REOPEN_MARKER));
+  assert.match(note, /- \[ \] a\n- \[ \] b/);
+  assert.match(note, /2 unchecked item\(s\)/);
+  assert.match(note, /Out of scope/);
+  assert.doesNotMatch(note, /\(reopen/);
+  assert.match(reopenNote(["a"], 3), /\(reopen 3\)/);
+});
+
+test("findReopenNote and reopenCount read the earlier note", () => {
+  assert.equal(findReopenNote([{ body: "hi" }, {}, null]), undefined);
+  assert.equal(findReopenNote(undefined), undefined);
+  const note = { id: 9, user: { login: "github-actions[bot]" }, body: reopenNote(["a"]) };
+  assert.equal(findReopenNote([{ body: "hi" }, note]), note);
+  assert.equal(reopenCount(undefined), 0);
+  assert.equal(reopenCount(note), 1);
+  assert.equal(reopenCount({ body: reopenNote(["a"], 4) }), 4);
+});
+
+test("findReopenNote skips a quoted or inline marker", () => {
+  const quoted = { id: 1, user: { login: "someone" }, body: reopenNote(["a"]) };
+  const inline = { id: 2, user: { login: "github-actions[bot]" }, body: "see " + reopenNote(["a"]) };
+  assert.equal(findReopenNote([quoted, inline]), undefined);
+});
