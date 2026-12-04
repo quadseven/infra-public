@@ -202,18 +202,38 @@ function noCriteriaNote() {
   );
 }
 
+// The identity the workflow's default token posts as. Only its own notes
+// count, and only when the marker opens the body, so a comment that quotes a
+// marker is never matched or overwritten.
+const GUARD_LOGIN = "github-actions[bot]";
+
+/**
+ * True when the guard itself wrote this comment and it opens with the marker.
+ *
+ * @param {{user?: {login?: string}, body?: string} | null | undefined} c
+ * @param {string} marker
+ * @returns {boolean}
+ */
+function isGuardNote(c, marker) {
+  return Boolean(
+    c && c.user && c.user.login === GUARD_LOGIN && (c.body || "").startsWith(marker),
+  );
+}
+
 /**
  * True when the note was already posted, so reopening and re-closing an issue
  * does not stack copies.
  *
- * @param {Array<{body?: string}>} comments
+ * @param {Array<{user?: {login?: string}, body?: string}>} comments
  * @returns {boolean}
  */
 function hasNoCriteriaNote(comments) {
-  return (comments || []).some((c) => ((c && c.body) || "").includes(NO_CRITERIA_MARKER));
+  return (comments || []).some((c) => isGuardNote(c, NO_CRITERIA_MARKER));
 }
 
 module.exports = {
+  GUARD_LOGIN,
+  isGuardNote,
   findUncheckedItems,
   parseChecklist,
   classify,
