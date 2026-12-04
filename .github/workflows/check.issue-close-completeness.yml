@@ -6,7 +6,8 @@ name: _reusable · issue-close completeness guard
 # the guard examined nothing, so it labels the issue closed-unverified (a
 # label, not a comment: comments email the owner) and does not reopen (an issue without checkboxes is legitimate
 # to have). Three states: open items -> reopen, all checked -> stands,
-# no criteria -> closed-unverified label.
+# no criteria -> closed-unverified label. A reopen posts one marker note; a
+# later reopen of the same issue edits it instead of adding another.
 # Escape hatches: close as "not planned" (state_reason=not_planned), or add a
 # `force-close`/`wontfix` label. Exempt sections (Out of scope / Blocked by /
 # Reverse-if-wrong / Candidate / Further notes) are NOT counted.
@@ -62,7 +63,7 @@ jobs:
         with:
           script: |
             const path = require("path");
-            const { classify } = require(
+            const { classify, reopenNote, findReopenNote, reopenCount } = require(
               path.join(process.env.GITHUB_WORKSPACE, "_close-completeness-guard-src",
                 ".github", "scripts", "close-completeness", "parse.js")
             );
@@ -107,11 +108,24 @@ jobs:
               issue_number: issue.number, state: "open",
             });
 
-            const formattedList = uncheckedItems.map(i => `- [ ] ${i}`).join("\n");
-            await github.rest.issues.createComment({
+            // One reopen note per issue: a repeat reopen edits the guard's
+            // earlier note in place, so a close loop does not stack comments.
+            // Only a note the guard wrote, with the marker first, counts.
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: issue.number,
-              body: `🚧 **Reopened by the close-completeness guard** — closed as *completed* but still has ${uncheckedItems.length} unchecked item(s):\n\n${formattedList}\n\n` +
-                `Finish + check them, or close it **as "not planned"** / add a \`force-close\` label. Exempt sections (Out of scope / Blocked by / Reverse-if-wrong / Candidate / Further notes) are not counted.`,
+              issue_number: issue.number, per_page: 100,
             });
+            const prior = findReopenNote(comments);
+            const body = reopenNote(uncheckedItems, reopenCount(prior) + 1);
+            if (prior) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: prior.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: issue.number, body,
+              });
+            }
             core.warning(`reopened #${issue.number} — ${uncheckedItems.length} unchecked item(s)`);
