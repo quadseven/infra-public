@@ -179,6 +179,7 @@ class CurlTimeouts(unittest.TestCase):
         self.assertIn("curl missing", errors[0])
 
     def test_curl_mentioned_in_quoted_echo_text_is_not_flagged(self):
+        """Leave harmless prose examples alone."""
         for line in (
             'echo "Install it: curl -LsSf https://example.invalid/install.sh | sh"',
             "echo 'Install it: curl -LsSf https://example.invalid/install.sh | sh'",
@@ -187,6 +188,7 @@ class CurlTimeouts(unittest.TestCase):
                 self.assertEqual(lint_curl_timeouts(DUMMY, line), [])
 
     def test_curl_command_substitution_inside_quoted_text_is_checked(self):
+        """Inspect executable substitutions even inside quoted output."""
         for line in (
             'echo "$(curl -fsS https://example.invalid)"',
             'echo `curl -fsS https://example.invalid`',
@@ -197,11 +199,18 @@ class CurlTimeouts(unittest.TestCase):
                 self.assertIn("curl missing", errors[0])
 
     def test_quoted_shell_code_arguments_are_checked(self):
+        """Inspect quoted code passed to shells, SSH, and command wrappers."""
         for line in (
             "bash -c 'curl -fsS https://example.invalid'",
             "bash -e -c 'curl -fsS https://example.invalid'",
             "bash --noprofile -c 'curl -fsS https://example.invalid'",
             "env FOO=1 bash -c 'curl -fsS https://example.invalid'",
+            "timeout 60 bash -c 'curl -fsS https://example.invalid'",
+            "xargs sh -c 'curl -fsS https://example.invalid'",
+            "nohup bash -c 'curl -fsS https://example.invalid'",
+            "exec bash -c 'curl -fsS https://example.invalid'",
+            "env -i X=1 bash -c 'curl -fsS https://example.invalid'",
+            'eval "curl -fsS https://example.invalid"',
             "ssh host 'curl -fsS https://example.invalid'",
             "ssh -o StrictHostKeyChecking=no host 'curl -fsS https://example.invalid'",
         ):
@@ -211,23 +220,28 @@ class CurlTimeouts(unittest.TestCase):
                 self.assertIn("curl missing", errors[0])
 
     def test_malformed_quoted_yaml_command_does_not_hide_curl(self):
+        """Keep command content visible when a YAML scalar is malformed."""
         errors = lint_curl_timeouts(DUMMY, 'run: "echo ok; curl -fsS https://example.invalid')
         self.assertEqual(len(errors), 1)
 
     def test_substitutions_after_backticks_inside_double_quotes_are_checked(self):
+        """Continue scanning substitutions after a backtick expression."""
         line = 'echo "prefix `printf ok` suffix $(curl -fsS https://example.invalid)"'
         errors = lint_curl_timeouts(DUMMY, line)
         self.assertEqual(len(errors), 1)
 
     def test_escaped_apostrophe_does_not_hide_later_curl(self):
+        """Do not interpret an escaped apostrophe as an opening quote."""
         errors = lint_curl_timeouts(DUMMY, "echo it\\'s fine; curl \"$URL\"")
         self.assertEqual(len(errors), 1)
 
     def test_curl_with_quoted_url_is_still_checked(self):
+        """Retain curl invocations whose argument is a quoted URL."""
         errors = lint_curl_timeouts(DUMMY, 'curl "$URL"')
         self.assertEqual(len(errors), 1)
 
     def test_quoted_yaml_command_scalars_are_still_checked(self):
+        """Inspect command scalars quoted using either YAML style."""
         for line in (
             'run: "curl -fsS https://example.invalid"',
             "test-cmd: 'curl -fsS https://example.invalid'",
@@ -238,6 +252,7 @@ class CurlTimeouts(unittest.TestCase):
                 self.assertIn("curl missing", errors[0])
 
     def test_quoted_yaml_run_with_quoted_echo_prose_is_not_flagged(self):
+        """Mask prose after unwrapping a quoted YAML command scalar."""
         line = 'run: "echo \\"Install it: curl -LsSf https://example.invalid/install.sh | sh\\""'
         self.assertEqual(lint_curl_timeouts(DUMMY, line), [])
 

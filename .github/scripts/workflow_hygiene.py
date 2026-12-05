@@ -223,14 +223,13 @@ QUOTED_COMMAND_FIELD_RE = re.compile(
     r"^(\s*(?:-\s*)?(?:run|[A-Za-z0-9_-]*-cmd):\s*)(.*)$"
 )
 SHELL_COMMAND_STRING_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:(?:env|sudo|command)\s+)*"
+    r"(?:^|[;&|]\s*)(?:(?:timeout\s+\S+|xargs|nohup|exec|env(?:\s+-i)?|sudo|command)\s+)*"
     r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:[\w./-]+/)?"
     r"(?:bash|sh|dash|zsh)\b(?:\s+--[\w-]+|\s+-[A-Za-z]+)*"
     r"\s+-[A-Za-z]*c[A-Za-z]*\s+(['\"])"
 )
-SSH_COMMAND_STRING_RE = re.compile(
-    r"(?:^|[;&|]\s*)ssh(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+[^\s]+\s+(['\"])"
-)
+SSH_COMMAND_START_RE = re.compile(r"(?:^|[;&|]\s*)ssh\s+")
+EVAL_COMMAND_STRING_RE = re.compile(r"(?:^|[;&|]\s*)eval\s+(['\"])" )
 
 
 def _unwrap_quoted_command_field(line: str) -> str:
@@ -259,11 +258,56 @@ def _unwrap_quoted_command_field(line: str) -> str:
 
 def _executable_quote_starts(text: str) -> set[int]:
     """Find quoted shell code passed to an interpreter or remote shell."""
-    return {
+    starts = {
         match.start(1)
-        for pattern in (SHELL_COMMAND_STRING_RE, SSH_COMMAND_STRING_RE)
+        for pattern in (SHELL_COMMAND_STRING_RE, EVAL_COMMAND_STRING_RE)
         for match in pattern.finditer(text)
     }
+    starts.update(_ssh_command_quote_starts(text))
+    return starts
+
+
+def _ssh_command_quote_starts(text: str) -> set[int]:
+    """Find quoted remote commands after SSH options and the destination."""
+    takes_value = {"-b", "-c", "-D", "-E", "-e", "-F", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
+    starts: set[int] = set()
+    for match in SSH_COMMAND_START_RE.finditer(text):
+        pos = match.end()
+        while pos < len(text):
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            word_start = pos
+            quote: str | None = None
+            while pos < len(text):
+                ch = text[pos]
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if quote:
+                    if ch == quote:
+                        quote = None
+                elif ch in "'\"":
+                    quote = ch
+                elif ch.isspace():
+                    break
+                pos += 1
+            word = text[word_start:pos]
+            if not word:
+                break
+            if word.startswith("-"):
+                option = word.split("=", 1)[0]
+                if option in takes_value and option == word:
+                    while pos < len(text) and text[pos].isspace():
+                        pos += 1
+                    while pos < len(text) and not text[pos].isspace():
+                        pos += 1
+                continue
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos < len(text) and text[pos] in "'\"":
+                starts.add(pos)
+            break
+    return starts
 
 
 def _description_block_lines(lines: list[str]) -> set[int]:
