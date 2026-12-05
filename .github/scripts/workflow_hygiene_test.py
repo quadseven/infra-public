@@ -178,6 +178,28 @@ class CurlTimeouts(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("curl missing", errors[0])
 
+    def test_curl_mentioned_in_quoted_echo_text_is_not_flagged(self):
+        for line in (
+            'echo "Install it: curl -LsSf https://example.invalid/install.sh | sh"',
+            "echo 'Install it: curl -LsSf https://example.invalid/install.sh | sh'",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(lint_curl_timeouts(DUMMY, line), [])
+
+    def test_curl_command_substitution_inside_quoted_text_is_checked(self):
+        for line in (
+            'echo "$(curl -fsS https://example.invalid)"',
+            'echo `curl -fsS https://example.invalid`',
+        ):
+            with self.subTest(line=line):
+                errors = lint_curl_timeouts(DUMMY, line)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("curl missing", errors[0])
+
+    def test_curl_with_quoted_url_is_still_checked(self):
+        errors = lint_curl_timeouts(DUMMY, 'curl "$URL"')
+        self.assertEqual(len(errors), 1)
+
     def test_folded_block_scalar_curl_is_checked(self):
         # CodeRabbit #61: `run: >` (folded) was invisible to the old
         # `run: |`-only block detector.

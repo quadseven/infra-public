@@ -252,6 +252,150 @@ def _comment_run_above(lines: list[str], start: int) -> list[str]:
     return run
 
 
+def _command_substitution_end(text: str, start: int) -> int:
+    """Return the index just after the closing `)` for a `$(` at `start`."""
+    depth = 1
+    quote: str | None = None
+    backtick_return: str | None = None
+    i = start + 2
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+            elif text.startswith("$(", i):
+                depth += 1
+                i += 1
+            elif ch == "`":
+                backtick_return = '"'
+                quote = "`"
+        elif quote == "`":
+            if ch == "`":
+                quote = backtick_return
+                backtick_return = None
+        elif ch in "'\"`":
+            quote = ch
+        elif text.startswith("$(", i):
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _mask_double_quoted_content(text: str) -> str:
+    """Hide literal text in double quotes but retain executable substitutions."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\":
+            out.extend(" " for _ in text[i : i + 2])
+            i += 2
+        elif text.startswith("$(", i):
+            end = _command_substitution_end(text, i)
+            out.append("$(")
+            out.append(_mask_shell_literals(text[i + 2 : end - 1]))
+            out.append(")")
+            i = end
+        elif text[i] == "`":
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                elif text[end] == "`":
+                    break
+                else:
+                    end += 1
+            out.append("`")
+            out.append(_mask_shell_literals(text[i + 1 : end]))
+            if end < len(text):
+                out.append("`")
+                end += 1
+            i = end
+        else:
+            out.append(" ")
+            i += 1
+    return "".join(out)
+
+
+def _mask_shell_literals(text: str) -> str:
+    """Mask literal text while preserving executable substitutions and offsets."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                end = len(text)
+            out.extend(("'", " " * (end - i - 1)))
+            if end < len(text):
+                out.append("'")
+                end += 1
+            i = end
+        elif ch == '"':
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                elif text.startswith("$(", end):
+                    end = _command_substitution_end(text, end)
+                elif text[end] == '`':
+                    end += 1
+                    while end < len(text):
+                        if text[end] == "\\":
+                            end += 2
+                        elif text[end] == '`':
+                            end += 1
+                            break
+                        else:
+                            end += 1
+                elif text[end] == '"':
+                    break
+                else:
+                    end += 1
+            out.append('"')
+            out.append(_mask_double_quoted_content(text[i + 1 : end]))
+            if end < len(text):
+                out.append('"')
+                end += 1
+            i = end
+        elif text.startswith("$(", i):
+            end = _command_substitution_end(text, i)
+            out.append("$(")
+            out.append(_mask_shell_literals(text[i + 2 : end - 1]))
+            out.append(")")
+            i = end
+        elif ch == '`':
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                elif text[end] == '`':
+                    break
+                else:
+                    end += 1
+            out.append("`")
+            out.append(_mask_shell_literals(text[i + 1 : end]))
+            if end < len(text):
+                out.append("`")
+                end += 1
+            i = end
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def lint_curl_timeouts(path: Path, text: str) -> list[str]:
     """Rule 5. For each real `curl` invocation, in any field of a workflow or
     anywhere in a `.sh`, join backslash-continued lines into one logical
@@ -267,7 +411,7 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
     n = len(lines)
     i = 0
     while i < n:
-        code = code_part(lines[i])
+        code = _mask_shell_literals(code_part(lines[i]))
         if (
             i in desc_lines
             or PROSE_FIELD_RE.match(lines[i])
@@ -280,7 +424,7 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
         span = [lines[i]]
         while code_part(lines[i]).rstrip().endswith("\\") and i + 1 < n:
             i += 1
-            joined += " " + code_part(lines[i])
+            joined += " " + _mask_shell_literals(code_part(lines[i]))
             span.append(lines[i])
         opted_out = any(
             CURL_ALLOW_RE.search(ln) for ln in span + _comment_run_above(lines, start)
