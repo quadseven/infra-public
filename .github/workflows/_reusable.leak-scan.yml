@@ -371,6 +371,38 @@ jobs:
             exit 1
           fi
 
+      - name: "6b. Install the AWS CLI where the runner image lacks it"
+        if: steps.deny.outputs.param != ''
+        # The scanner reads the deny-list through the `aws` command. Hosted
+        # images carry it; the stock Actions runner image does not, and there
+        # every deny-list scan could only fail. Pinned version and checksums
+        # (AWS publishes no sums file for these zips, so each was captured
+        # from the versioned URL): bump all three together.
+        env:
+          AWSCLI_VERSION: "2.36.20"
+          SHA256_X86_64: 59bdfab4035b0251a0c8de801abe01928861a89e27433bb80fc3fcf6dfe32352
+          SHA256_AARCH64: e20779afe4c93c9e4f12961cf845b8f3ca157089344cb4b60ad5596314144e1e
+        run: |
+          set -euo pipefail
+          if command -v aws > /dev/null; then
+            echo "the runner already has the AWS CLI"
+            exit 0
+          fi
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sum="$SHA256_X86_64" ;;
+            aarch64) sum="$SHA256_AARCH64" ;;
+            *) echo "::error::no pinned AWS CLI for architecture '$arch'"; exit 1 ;;
+          esac
+          dir=$(mktemp -d "$RUNNER_TEMP/awscli.XXXXXX")
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 180 -o "$dir/awscli.zip" \
+            "https://awscli.amazonaws.com/awscli-exe-linux-${arch}-${AWSCLI_VERSION}.zip"
+          echo "$sum  $dir/awscli.zip" | sha256sum -c -
+          unzip -q "$dir/awscli.zip" -d "$dir"
+          "$dir/aws/install" --install-dir "$dir/cli" --bin-dir "$dir/bin"
+          "$dir/bin/aws" --version
+          printf '%s\n' "$dir/bin" >> "$GITHUB_PATH"
+
       - name: "7. Assume the deny-list read role"
         if: steps.deny.outputs.param != ''
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0

@@ -418,5 +418,80 @@ class PersonalDataInput(unittest.TestCase):
         self.assertIn("PERSONAL_DATA: ${{ inputs.personal-data }}", text)
 
 
+class AwsCliInstall(unittest.TestCase):
+    """Step 6b: a runner with no `aws` gets a pinned, checksum-checked one."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="leak-scan-aws-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        # PATH is this directory alone, so a real `aws` on the host is unseen.
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        for tool in ("bash", "mktemp", "mkdir", "cat", "chmod"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.path_file = self.tmp / "github_path"
+        self.path_file.touch()
+        self.fake("uname", 'echo "${FAKE_ARCH:-x86_64}"')
+        self.fake("curl", 'echo "$@" >> "$RUNNER_TEMP/curl.log"')
+        self.fake("sha256sum", 'cat >> "$RUNNER_TEMP/sums.log"; exit "${SUM_RC:-0}"')
+        # "Unpacks" an installer that drops a working `aws` into --bin-dir.
+        self.fake(
+            "unzip",
+            'mkdir -p "$4/aws"\n'
+            "cat > \"$4/aws/install\" <<'EOF'\n"
+            "#!/usr/bin/env bash\n"
+            'mkdir -p "$4"; printf \'#!/usr/bin/env bash\\necho aws-cli/fake\\n\' > "$4/aws"; chmod +x "$4/aws"\n'
+            "EOF\n"
+            'chmod +x "$4/aws/install"',
+        )
+
+    def fake(self, name: str, body: str) -> None:
+        f = self.bin / name
+        f.write_text(f"#!{shutil.which('bash')}\n{body}\n")
+        f.chmod(0o755)
+
+    def run_step(self, **env: str) -> subprocess.CompletedProcess:
+        _, script = step("6b.")
+        text = WORKFLOW.read_text()
+        block = text[text.index('"6b.') : text.index('"7. Assume')]
+        pins = dict(re.findall(r'^          (AWSCLI_VERSION|SHA256_\w+): "?([\w.]+)"?$', block, re.M))
+        return subprocess.run(
+            [shutil.which("bash"), "-c", script],
+            env={"PATH": str(self.bin), "RUNNER_TEMP": str(self.tmp), "GITHUB_PATH": str(self.path_file), **pins, **env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_a_runner_with_the_cli_downloads_nothing(self) -> None:
+        self.fake("aws", "true")
+        res = self.run_step()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((self.tmp / "curl.log").exists())
+        self.assertEqual(self.path_file.read_text(), "")
+
+    def test_a_runner_without_it_installs_and_exports_the_path(self) -> None:
+        res = self.run_step()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("awscli-exe-linux-x86_64-2.36.20.zip", (self.tmp / "curl.log").read_text())
+        self.assertIn("59bdfab4035b", (self.tmp / "sums.log").read_text())
+        self.assertTrue((Path(self.path_file.read_text().strip()) / "aws").is_file())
+
+    def test_arm_gets_the_arm_checksum(self) -> None:
+        res = self.run_step(FAKE_ARCH="aarch64")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("e20779afe4c9", (self.tmp / "sums.log").read_text())
+
+    def test_a_checksum_mismatch_fails_and_installs_nothing(self) -> None:
+        res = self.run_step(SUM_RC="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.path_file.read_text(), "")
+
+    def test_an_unpinned_architecture_fails(self) -> None:
+        res = self.run_step(FAKE_ARCH="riscv64")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.tmp / "curl.log").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
