@@ -222,6 +222,11 @@ PROSE_FIELD_RE = re.compile(r"^\s*(?:-\s*)?(?:description|name):\s*(?![|>])\S")
 QUOTED_COMMAND_FIELD_RE = re.compile(
     r"^(\s*(?:-\s*)?(?:run|[A-Za-z0-9_-]*-cmd):\s*)(.*)$"
 )
+SHELL_COMMAND_STRING_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:(?:env|sudo)\s+)*(?:[\w./-]+/)?"
+    r"(?:bash|sh|dash|zsh)\s+-[A-Za-z]*c[A-Za-z]*\s+(['\"])"
+)
+SSH_COMMAND_STRING_RE = re.compile(r"(?:^|[;&|]\s*)ssh\s+[^\s]+\s+(['\"])" )
 
 
 def _unwrap_quoted_command_field(line: str) -> str:
@@ -240,6 +245,15 @@ def _unwrap_quoted_command_field(line: str) -> str:
     else:
         return line
     return match.group(1) + value
+
+
+def _executable_quote_starts(text: str) -> set[int]:
+    """Find quoted shell code passed to an interpreter or remote shell."""
+    return {
+        match.start(1)
+        for pattern in (SHELL_COMMAND_STRING_RE, SSH_COMMAND_STRING_RE)
+        for match in pattern.finditer(text)
+    }
 
 
 def _description_block_lines(lines: list[str]) -> set[int]:
@@ -352,16 +366,26 @@ def _mask_double_quoted_content(text: str) -> str:
 def _mask_shell_literals(text: str) -> str:
     """Mask literal text while preserving executable substitutions and offsets."""
     out: list[str] = []
+    executable_quotes = _executable_quote_starts(text)
     i = 0
     while i < len(text):
         ch = text[i]
-        if ch == "'":
+        if ch == "\\" and i + 1 < len(text):
+            out.append(text[i : i + 2])
+            i += 2
+        elif ch == "'":
             end = text.find("'", i + 1)
             if end < 0:
                 end = len(text)
-            out.extend(("'", " " * (end - i - 1)))
+            content = text[i + 1 : end]
+            executable = i in executable_quotes
+            masked = _mask_shell_literals(content) if executable else " " * len(content)
+            out.extend((";" if executable else "'", masked))
             if end < len(text):
-                out.append("'")
+                if executable:
+                    out.append(";")
+                else:
+                    out.append("'")
                 end += 1
             i = end
         elif ch == '"':
@@ -385,10 +409,18 @@ def _mask_shell_literals(text: str) -> str:
                     break
                 else:
                     end += 1
-            out.append('"')
-            out.append(_mask_double_quoted_content(text[i + 1 : end]))
-            if end < len(text):
+            content = text[i + 1 : end]
+            if i in executable_quotes:
+                out.append(";")
+                out.append(_mask_shell_literals(content))
+                if end < len(text):
+                    out.append(";")
+            else:
                 out.append('"')
+                out.append(_mask_double_quoted_content(content))
+                if end < len(text):
+                    out.append('"')
+            if end < len(text):
                 end += 1
             i = end
         elif text.startswith("$(", i):

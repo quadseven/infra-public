@@ -196,6 +196,20 @@ class CurlTimeouts(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn("curl missing", errors[0])
 
+    def test_quoted_shell_code_arguments_are_checked(self):
+        for line in (
+            "bash -c 'curl -fsS https://example.invalid'",
+            "ssh host 'curl -fsS https://example.invalid'",
+        ):
+            with self.subTest(line=line):
+                errors = lint_curl_timeouts(DUMMY, line)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("curl missing", errors[0])
+
+    def test_escaped_apostrophe_does_not_hide_later_curl(self):
+        errors = lint_curl_timeouts(DUMMY, "echo it\\'s fine; curl \"$URL\"")
+        self.assertEqual(len(errors), 1)
+
     def test_curl_with_quoted_url_is_still_checked(self):
         errors = lint_curl_timeouts(DUMMY, 'curl "$URL"')
         self.assertEqual(len(errors), 1)
