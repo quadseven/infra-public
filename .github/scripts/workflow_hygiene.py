@@ -35,6 +35,7 @@ Exit 0 means clean; exit 1 reports violations as CI annotations.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -218,6 +219,95 @@ DESC_BLOCK_RE = re.compile(r"^(\s*)description:\s*[|>]")
 # `smoke-cmd: curl ...` input to a reusable that executes it), and those must
 # stay checked.
 PROSE_FIELD_RE = re.compile(r"^\s*(?:-\s*)?(?:description|name):\s*(?![|>])\S")
+QUOTED_COMMAND_FIELD_RE = re.compile(
+    r"^(\s*(?:-\s*)?(?:run|[A-Za-z0-9_-]*-cmd):\s*)(.*)$"
+)
+SHELL_COMMAND_STRING_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:(?:timeout\s+\S+|xargs|nohup|exec|env(?:\s+-i)?|sudo|command)\s+)*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:[\w./-]+/)?"
+    r"(?:bash|sh|dash|zsh)\b(?:\s+--[\w-]+|\s+-[A-Za-z]+)*"
+    r"\s+-[A-Za-z]*c[A-Za-z]*\s+(['\"])"
+)
+SSH_COMMAND_START_RE = re.compile(r"(?:^|[;&|]\s*)ssh\s+")
+EVAL_COMMAND_STRING_RE = re.compile(r"(?:^|[;&|]\s*)eval\s+(['\"])" )
+
+
+def _unwrap_quoted_command_field(line: str) -> str:
+    """Expose a quoted YAML command scalar before applying shell quoting rules."""
+    match = QUOTED_COMMAND_FIELD_RE.match(line)
+    if not match:
+        return line
+    value = match.group(2)
+    if value.startswith('"'):
+        if len(value) >= 2 and value.endswith('"'):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = value[1:-1]
+        else:
+            value = value[1:]
+    elif value.startswith("'"):
+        if len(value) >= 2 and value.endswith("'"):
+            value = value[1:-1].replace("''", "'")
+        else:
+            value = value[1:]
+    else:
+        return line
+    return match.group(1) + value
+
+
+def _executable_quote_starts(text: str) -> set[int]:
+    """Find quoted shell code passed to an interpreter or remote shell."""
+    starts = {
+        match.start(1)
+        for pattern in (SHELL_COMMAND_STRING_RE, EVAL_COMMAND_STRING_RE)
+        for match in pattern.finditer(text)
+    }
+    starts.update(_ssh_command_quote_starts(text))
+    return starts
+
+
+def _ssh_command_quote_starts(text: str) -> set[int]:
+    """Find quoted remote commands after SSH options and the destination."""
+    takes_value = {"-b", "-c", "-D", "-E", "-e", "-F", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
+    starts: set[int] = set()
+    for match in SSH_COMMAND_START_RE.finditer(text):
+        pos = match.end()
+        while pos < len(text):
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            word_start = pos
+            quote: str | None = None
+            while pos < len(text):
+                ch = text[pos]
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if quote:
+                    if ch == quote:
+                        quote = None
+                elif ch in "'\"":
+                    quote = ch
+                elif ch.isspace():
+                    break
+                pos += 1
+            word = text[word_start:pos]
+            if not word:
+                break
+            if word.startswith("-"):
+                option = word.split("=", 1)[0]
+                if option in takes_value and option == word:
+                    while pos < len(text) and text[pos].isspace():
+                        pos += 1
+                    while pos < len(text) and not text[pos].isspace():
+                        pos += 1
+                continue
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos < len(text) and text[pos] in "'\"":
+                starts.add(pos)
+            break
+    return starts
 
 
 def _description_block_lines(lines: list[str]) -> set[int]:
@@ -252,6 +342,168 @@ def _comment_run_above(lines: list[str], start: int) -> list[str]:
     return run
 
 
+def _command_substitution_end(text: str, start: int) -> int:
+    """Return the index just after the closing `)` for a `$(` at `start`."""
+    depth = 1
+    quote: str | None = None
+    backtick_return: str | None = None
+    i = start + 2
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+            elif text.startswith("$(", i):
+                depth += 1
+                i += 1
+            elif ch == "`":
+                backtick_return = '"'
+                quote = "`"
+        elif quote == "`":
+            if ch == "`":
+                quote = backtick_return
+                backtick_return = None
+        elif ch in "'\"`":
+            quote = ch
+        elif text.startswith("$(", i):
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _mask_double_quoted_content(text: str) -> str:
+    """Hide literal text in double quotes but retain executable substitutions."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\":
+            out.extend(" " for _ in text[i : i + 2])
+            i += 2
+        elif text.startswith("$(", i):
+            end = _command_substitution_end(text, i)
+            out.append("$(")
+            out.append(_mask_shell_literals(text[i + 2 : end - 1]))
+            out.append(")")
+            i = end
+        elif text[i] == "`":
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                elif text[end] == "`":
+                    break
+                else:
+                    end += 1
+            out.append("`")
+            out.append(_mask_shell_literals(text[i + 1 : end]))
+            if end < len(text):
+                out.append("`")
+                end += 1
+            i = end
+        else:
+            out.append(" ")
+            i += 1
+    return "".join(out)
+
+
+def _mask_shell_literals(text: str) -> str:
+    """Mask literal text while preserving executable substitutions and offsets."""
+    out: list[str] = []
+    executable_quotes = _executable_quote_starts(text)
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            out.append(text[i : i + 2])
+            i += 2
+        elif ch == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                end = len(text)
+            content = text[i + 1 : end]
+            executable = i in executable_quotes
+            masked = _mask_shell_literals(content) if executable else " " * len(content)
+            out.extend((";" if executable else "'", masked))
+            if end < len(text):
+                if executable:
+                    out.append(";")
+                else:
+                    out.append("'")
+                end += 1
+            i = end
+        elif ch == '"':
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                elif text.startswith("$(", end):
+                    end = _command_substitution_end(text, end)
+                elif text[end] == '`':
+                    end += 1
+                    while end < len(text):
+                        if text[end] == "\\":
+                            end += 2
+                        elif text[end] == '`':
+                            end += 1
+                            break
+                        else:
+                            end += 1
+                elif text[end] == '"':
+                    break
+                else:
+                    end += 1
+            content = text[i + 1 : end]
+            if i in executable_quotes:
+                out.append(";")
+                out.append(_mask_shell_literals(content))
+                if end < len(text):
+                    out.append(";")
+            else:
+                out.append('"')
+                out.append(_mask_double_quoted_content(content))
+                if end < len(text):
+                    out.append('"')
+            if end < len(text):
+                end += 1
+            i = end
+        elif text.startswith("$(", i):
+            end = _command_substitution_end(text, i)
+            out.append("$(")
+            out.append(_mask_shell_literals(text[i + 2 : end - 1]))
+            out.append(")")
+            i = end
+        elif ch == '`':
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                elif text[end] == '`':
+                    break
+                else:
+                    end += 1
+            out.append("`")
+            out.append(_mask_shell_literals(text[i + 1 : end]))
+            if end < len(text):
+                out.append("`")
+                end += 1
+            i = end
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def lint_curl_timeouts(path: Path, text: str) -> list[str]:
     """Rule 5. For each real `curl` invocation, in any field of a workflow or
     anywhere in a `.sh`, join backslash-continued lines into one logical
@@ -267,7 +519,7 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
     n = len(lines)
     i = 0
     while i < n:
-        code = code_part(lines[i])
+        code = _mask_shell_literals(_unwrap_quoted_command_field(code_part(lines[i])))
         if (
             i in desc_lines
             or PROSE_FIELD_RE.match(lines[i])
@@ -280,7 +532,9 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
         span = [lines[i]]
         while code_part(lines[i]).rstrip().endswith("\\") and i + 1 < n:
             i += 1
-            joined += " " + code_part(lines[i])
+            joined += " " + _mask_shell_literals(
+                _unwrap_quoted_command_field(code_part(lines[i]))
+            )
             span.append(lines[i])
         opted_out = any(
             CURL_ALLOW_RE.search(ln) for ln in span + _comment_run_above(lines, start)
