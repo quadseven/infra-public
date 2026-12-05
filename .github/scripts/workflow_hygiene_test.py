@@ -200,6 +200,20 @@ class CurlTimeouts(unittest.TestCase):
         errors = lint_curl_timeouts(DUMMY, 'curl "$URL"')
         self.assertEqual(len(errors), 1)
 
+    def test_quoted_yaml_command_scalars_are_still_checked(self):
+        for line in (
+            'run: "curl -fsS https://example.invalid"',
+            "test-cmd: 'curl -fsS https://example.invalid'",
+        ):
+            with self.subTest(line=line):
+                errors = lint_curl_timeouts(DUMMY, line)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("curl missing", errors[0])
+
+    def test_quoted_yaml_run_with_quoted_echo_prose_is_not_flagged(self):
+        line = 'run: "echo \\"Install it: curl -LsSf https://example.invalid/install.sh | sh\\""'
+        self.assertEqual(lint_curl_timeouts(DUMMY, line), [])
+
     def test_folded_block_scalar_curl_is_checked(self):
         # CodeRabbit #61: `run: >` (folded) was invisible to the old
         # `run: |`-only block detector.

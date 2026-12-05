@@ -35,6 +35,7 @@ Exit 0 means clean; exit 1 reports violations as CI annotations.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -218,6 +219,27 @@ DESC_BLOCK_RE = re.compile(r"^(\s*)description:\s*[|>]")
 # `smoke-cmd: curl ...` input to a reusable that executes it), and those must
 # stay checked.
 PROSE_FIELD_RE = re.compile(r"^\s*(?:-\s*)?(?:description|name):\s*(?![|>])\S")
+QUOTED_COMMAND_FIELD_RE = re.compile(
+    r"^(\s*(?:-\s*)?(?:run|[A-Za-z0-9_-]*-cmd):\s*)(.*)$"
+)
+
+
+def _unwrap_quoted_command_field(line: str) -> str:
+    """Expose a quoted YAML command scalar before applying shell quoting rules."""
+    match = QUOTED_COMMAND_FIELD_RE.match(line)
+    if not match:
+        return line
+    value = match.group(2)
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return line
+    elif len(value) >= 2 and value[0] == value[-1] == "'":
+        value = value[1:-1].replace("''", "'")
+    else:
+        return line
+    return match.group(1) + value
 
 
 def _description_block_lines(lines: list[str]) -> set[int]:
@@ -411,7 +433,7 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
     n = len(lines)
     i = 0
     while i < n:
-        code = _mask_shell_literals(code_part(lines[i]))
+        code = _mask_shell_literals(_unwrap_quoted_command_field(code_part(lines[i])))
         if (
             i in desc_lines
             or PROSE_FIELD_RE.match(lines[i])
@@ -424,7 +446,9 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
         span = [lines[i]]
         while code_part(lines[i]).rstrip().endswith("\\") and i + 1 < n:
             i += 1
-            joined += " " + _mask_shell_literals(code_part(lines[i]))
+            joined += " " + _mask_shell_literals(
+                _unwrap_quoted_command_field(code_part(lines[i]))
+            )
             span.append(lines[i])
         opted_out = any(
             CURL_ALLOW_RE.search(ln) for ln in span + _comment_run_above(lines, start)
