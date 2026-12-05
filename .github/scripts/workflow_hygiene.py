@@ -223,10 +223,14 @@ QUOTED_COMMAND_FIELD_RE = re.compile(
     r"^(\s*(?:-\s*)?(?:run|[A-Za-z0-9_-]*-cmd):\s*)(.*)$"
 )
 SHELL_COMMAND_STRING_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:(?:env|sudo)\s+)*(?:[\w./-]+/)?"
-    r"(?:bash|sh|dash|zsh)\s+-[A-Za-z]*c[A-Za-z]*\s+(['\"])"
+    r"(?:^|[;&|]\s*)(?:(?:env|sudo|command)\s+)*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:[\w./-]+/)?"
+    r"(?:bash|sh|dash|zsh)\b(?:\s+--[\w-]+|\s+-[A-Za-z]+)*"
+    r"\s+-[A-Za-z]*c[A-Za-z]*\s+(['\"])"
 )
-SSH_COMMAND_STRING_RE = re.compile(r"(?:^|[;&|]\s*)ssh\s+[^\s]+\s+(['\"])" )
+SSH_COMMAND_STRING_RE = re.compile(
+    r"(?:^|[;&|]\s*)ssh(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+[^\s]+\s+(['\"])"
+)
 
 
 def _unwrap_quoted_command_field(line: str) -> str:
@@ -235,13 +239,19 @@ def _unwrap_quoted_command_field(line: str) -> str:
     if not match:
         return line
     value = match.group(2)
-    if len(value) >= 2 and value[0] == value[-1] == '"':
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            return line
-    elif len(value) >= 2 and value[0] == value[-1] == "'":
-        value = value[1:-1].replace("''", "'")
+    if value.startswith('"'):
+        if len(value) >= 2 and value.endswith('"'):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = value[1:-1]
+        else:
+            value = value[1:]
+    elif value.startswith("'"):
+        if len(value) >= 2 and value.endswith("'"):
+            value = value[1:-1].replace("''", "'")
+        else:
+            value = value[1:]
     else:
         return line
     return match.group(1) + value

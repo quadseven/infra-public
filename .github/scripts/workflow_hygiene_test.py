@@ -199,12 +199,25 @@ class CurlTimeouts(unittest.TestCase):
     def test_quoted_shell_code_arguments_are_checked(self):
         for line in (
             "bash -c 'curl -fsS https://example.invalid'",
+            "bash -e -c 'curl -fsS https://example.invalid'",
+            "bash --noprofile -c 'curl -fsS https://example.invalid'",
+            "env FOO=1 bash -c 'curl -fsS https://example.invalid'",
             "ssh host 'curl -fsS https://example.invalid'",
+            "ssh -o StrictHostKeyChecking=no host 'curl -fsS https://example.invalid'",
         ):
             with self.subTest(line=line):
                 errors = lint_curl_timeouts(DUMMY, line)
                 self.assertEqual(len(errors), 1)
                 self.assertIn("curl missing", errors[0])
+
+    def test_malformed_quoted_yaml_command_does_not_hide_curl(self):
+        errors = lint_curl_timeouts(DUMMY, 'run: "echo ok; curl -fsS https://example.invalid')
+        self.assertEqual(len(errors), 1)
+
+    def test_substitutions_after_backticks_inside_double_quotes_are_checked(self):
+        line = 'echo "prefix `printf ok` suffix $(curl -fsS https://example.invalid)"'
+        errors = lint_curl_timeouts(DUMMY, line)
+        self.assertEqual(len(errors), 1)
 
     def test_escaped_apostrophe_does_not_hide_later_curl(self):
         errors = lint_curl_timeouts(DUMMY, "echo it\\'s fine; curl \"$URL\"")
