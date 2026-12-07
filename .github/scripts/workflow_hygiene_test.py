@@ -267,6 +267,61 @@ class CurlTimeouts(unittest.TestCase):
         errors = lint_curl_timeouts(DUMMY, "\n".join(lines))
         self.assertEqual(len(errors), 1)
 
+    def test_curl_in_quoted_echo_text_is_not_flagged(self):
+        # #223: a curl inside a single- or double-quoted string on its line
+        # is display text, not a command - masking the span content must
+        # leave nothing for Rule 5 to match.
+        for line in (
+            'echo "Install it: curl -LsSf https://example.invalid/install.sh | sh"',
+            'echo "  Install it: curl -LsSf https://example.invalid/install.sh | sh'
+            '   # then re-run ./install.sh" >&2',
+            "echo 'Install it: curl -LsSf https://example.invalid/install.sh | sh'",
+            'MSG="install with: curl -LsSf https://example.invalid | sh"',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(lint_curl_timeouts(DUMMY, line), [])
+
+    def test_curl_in_substitution_inside_quotes_is_checked(self):
+        # Bash expands $() and backticks inside double quotes, so a curl
+        # there still runs and must stay checked (the second acceptance
+        # case on #223).
+        for line in (
+            'x="$(curl -fsS https://example.invalid)"',
+            'echo "$(curl -fsS https://example.invalid)"',
+            "echo `curl -fsS https://example.invalid`",
+            'echo "pre `echo mid` post $(curl -fsS https://example.invalid)"',
+        ):
+            with self.subTest(line=line):
+                errors = lint_curl_timeouts(DUMMY, line)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("curl missing", errors[0])
+
+    def test_quoted_curl_argument_is_still_checked(self):
+        # Masking blanks span content but keeps the quote characters, so a
+        # real curl with a quoted argument keeps matching through the quote.
+        errors = lint_curl_timeouts(DUMMY, 'curl "$URL"')
+        self.assertEqual(len(errors), 1)
+
+    def test_fully_quoted_command_field_is_still_checked(self):
+        # A `run:`/`*-cmd:` value that is entirely one quoted string
+        # executes as-is (YAML strips the quotes), so it is excluded from
+        # masking and stays checked exactly as before masking existed.
+        for line in (
+            'run: "cd /tmp && curl -fsS https://example.invalid"',
+            "test-cmd: 'env; curl -fsS https://example.invalid'",
+        ):
+            with self.subTest(line=line):
+                errors = lint_curl_timeouts(DUMMY, line)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("curl missing", errors[0])
+
+    def test_escaped_apostrophe_does_not_open_a_span(self):
+        # A backslash outside quotes escapes the next character: the
+        # apostrophe in it\'s must not open a quoted span that hides a
+        # later real curl.
+        errors = lint_curl_timeouts(DUMMY, 'echo it\\\'s fine; curl "$URL"')
+        self.assertEqual(len(errors), 1)
+
 
 class SetE(unittest.TestCase):
     def test_set_e_present_passes(self):

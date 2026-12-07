@@ -218,6 +218,160 @@ DESC_BLOCK_RE = re.compile(r"^(\s*)description:\s*[|>]")
 # `smoke-cmd: curl ...` input to a reusable that executes it), and those must
 # stay checked.
 PROSE_FIELD_RE = re.compile(r"^\s*(?:-\s*)?(?:description|name):\s*(?![|>])\S")
+# A line whose entire `run:`/`*-cmd:` value is one quoted string: YAML strips
+# the quotes and the value executes as-is, so the line is excluded from
+# quoted-span masking below and stays checked exactly as before masking
+# existed (`.*\1` is greedy, so the last matching closing quote wins - a
+# misjudged line stays visible to the rule, never hidden).
+FULLY_QUOTED_COMMAND_FIELD_RE = re.compile(
+    r"^\s*(?:-\s*)?(?:run|[A-Za-z0-9_-]*-cmd):\s*(['\"]).*\1\s*$"
+)
+
+
+def _span_end(text: str, start: int, quote: str) -> int:
+    """The index of the closing `quote` at or after `start`, or len(text)
+    when the span never closes. A `\\x` pair is skipped inside double
+    quotes only: bash treats a backslash inside single quotes literally."""
+    i = start
+    n = len(text)
+    while i < n:
+        if quote == '"' and text[i] == "\\" and i + 1 < n:
+            i += 2
+        elif text[i] == quote:
+            return i
+        else:
+            i += 1
+    return n
+
+
+def _backtick_end(text: str, start: int) -> int:
+    """The index of the closing backtick at or after `start`, or len(text)."""
+    i = start
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+        elif text[i] == "`":
+            return i
+        else:
+            i += 1
+    return n
+
+
+def _substitution_end(text: str, start: int) -> int:
+    """The index just after the `)` closing the `$(` at `start`, or
+    len(text) when it never closes. Nesting, quoting and backticks inside
+    the substitution are tracked: quotes and backticks open new spans there
+    the way they do at the top level."""
+    depth = 1
+    i = start + 2
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+        elif ch == "'" or ch == '"':
+            i = _span_end(text, i + 1, ch)
+            if i < n:
+                i += 1
+        elif ch == "`":
+            i = _backtick_end(text, i + 1)
+            if i < n:
+                i += 1
+        elif text.startswith("$(", i):
+            depth += 1
+            i += 2
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+            i += 1
+        else:
+            i += 1
+    return n
+
+
+def _mask_double_quoted_inner(text: str) -> str:
+    """Blank the literal text inside a double-quoted span. Bash still
+    expands `$()` substitutions and backticks inside double quotes, so
+    their content is kept - recursed with full shell semantics - instead of
+    blanked, and `\\x` escape pairs are kept for the same reason."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+        elif text.startswith("$(", i):
+            end = _substitution_end(text, i)
+            out.append("$(")
+            out.append(_mask_quoted_text(text[i + 2 : end - 1]))
+            out.append(")")
+            i = end
+        elif text[i] == "`":
+            end = _backtick_end(text, i + 1)
+            out.append("`")
+            out.append(_mask_quoted_text(text[i + 1 : end]))
+            if end < n:
+                out.append("`")
+                end += 1
+            i = end
+        else:
+            out.append(" ")
+            i += 1
+    return "".join(out)
+
+
+def _mask_quoted_text(line: str) -> str:
+    """Blank the content of quoted spans on one line so a curl that is only
+    text inside an echo/assignment string no longer matches Rule 5, the way
+    `code_part` already ignores comments. Quote characters and offsets are
+    kept (`curl "$URL"` still matches through the quote after `curl`),
+    single-quoted content is blanked wholesale (nothing expands inside it),
+    double-quoted content keeps its `$()`/backtick spans, and every span is
+    length-preserving so the join of backslash-continued lines stays
+    aligned. An unterminated span blanks to the end of the line: masking is
+    per line, like every other Rule 5 shortcut."""
+    if FULLY_QUOTED_COMMAND_FIELD_RE.match(line):
+        return line
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(line[i : i + 2])
+            i += 2
+        elif ch == "'" or ch == '"':
+            end = _span_end(line, i + 1, ch)
+            out.append(ch)
+            if ch == "'":
+                out.append(" " * (end - i - 1))
+            else:
+                out.append(_mask_double_quoted_inner(line[i + 1 : end]))
+            if end < n:
+                out.append(ch)
+                end += 1
+            i = end
+        elif line.startswith("$(", i):
+            end = _substitution_end(line, i)
+            out.append("$(")
+            out.append(_mask_quoted_text(line[i + 2 : end - 1]))
+            out.append(")")
+            i = end
+        elif ch == "`":
+            end = _backtick_end(line, i + 1)
+            out.append("`")
+            out.append(_mask_quoted_text(line[i + 1 : end]))
+            if end < n:
+                out.append("`")
+                end += 1
+            i = end
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def _description_block_lines(lines: list[str]) -> set[int]:
@@ -257,17 +411,20 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
     anywhere in a `.sh`, join backslash-continued lines into one logical
     command and require both a total-time bound and a connect bound, read
     from code only (a bound in a trailing comment does not count). Skips a
-    curl that appears only in a comment, inside a `description:` block
-    scalar, or in a single-line `description:`/`name:` value, and one opted
-    out by the allow-marker on any line of the command or anywhere in the
-    comment lines directly above it."""
+    curl that appears only in a comment, only inside a quoted string on its
+    line (the span content is masked out first; a curl inside a `$()`
+    substitution or backticks within a string still runs and stays
+    checked), inside a `description:` block scalar, or in a single-line
+    `description:`/`name:` value, and one opted out by the allow-marker on
+    any line of the command or anywhere in the comment lines directly above
+    it."""
     errors: list[str] = []
     lines = text.splitlines()
     desc_lines = _description_block_lines(lines)
     n = len(lines)
     i = 0
     while i < n:
-        code = code_part(lines[i])
+        code = _mask_quoted_text(code_part(lines[i]))
         if (
             i in desc_lines
             or PROSE_FIELD_RE.match(lines[i])
@@ -280,7 +437,7 @@ def lint_curl_timeouts(path: Path, text: str) -> list[str]:
         span = [lines[i]]
         while code_part(lines[i]).rstrip().endswith("\\") and i + 1 < n:
             i += 1
-            joined += " " + code_part(lines[i])
+            joined += " " + _mask_quoted_text(code_part(lines[i]))
             span.append(lines[i])
         opted_out = any(
             CURL_ALLOW_RE.search(ln) for ln in span + _comment_run_above(lines, start)
