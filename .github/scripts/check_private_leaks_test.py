@@ -65,6 +65,20 @@ class GenericShapes(unittest.TestCase):
     """One positive per shape. A leak class with no fixture is a leak class
     that can be deleted by accident."""
 
+    def test_private_agent_signature_is_caught_and_redacted(self):
+        marker = "<!-- fleet:sig v1 host=example-host session=example-session -->"  # leak-guard-allow: fixture
+        for text in (marker, f"+{marker}"):
+            with self.subTest(text=text):
+                out = hits(text, diff_mode=text.startswith("+"))
+                self.assertEqual(len(out), 1)
+                self.assertIn("private-provenance", out[0])
+                self.assertNotIn("example-host", out[0])
+                self.assertNotIn("example-session", out[0])
+
+    def test_generic_signature_reference_is_clean(self):
+        self.assertEqual(hits("Public bodies may include a generic author signature."), [])
+        self.assertEqual(hits("<!-- fleet:sig v1 model=example-model -->"), [])
+
     def test_tailnet_host(self):
         self.assertIn("tailnet-host", hits("box.ts.example.net")[0])  # leak-guard-allow: fixture
 
