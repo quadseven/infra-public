@@ -135,7 +135,14 @@ import sys
 # Generic shapes only. Every entry must be safe to read in a public repo, so
 # describe the SHAPE of a private identifier, never an instance of one. Each
 # maps to a bullet in templates/public-repo/AGENTS.md.
+PROVENANCE = "private-provenance"
+
 PATTERNS: list[tuple[str, str, str]] = [
+    (
+        PROVENANCE,
+        r"<!--\s*fleet:sig\s+v\d+\s+[^>]*\b(?:host|session)=[^\s>]+[^>]*-->",
+        "an agent signature containing a private host or session identifier",
+    ),
     (
         "tailnet-host",
         r"\b[a-z0-9-]+\.ts\.[a-z0-9-]+\.[a-z]{2,}\b",
@@ -331,7 +338,7 @@ def build_patterns(
 
 DENY = "deny-list"  # rule name for layer-2 hits; scan() redacts these
 HOUSEHOLD = "personal-deny-list"  # the same, for a mail or street value
-REDACTED_RULES = (DENY, HOUSEHOLD, PERSONAL)
+REDACTED_RULES = (DENY, HOUSEHOLD, PERSONAL, PROVENANCE)
 HOUSEHOLD_TERM = re.compile(r"@|^\d+\s+\S")
 
 
