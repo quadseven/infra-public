@@ -186,5 +186,18 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 
 **When stuck.** Labels and stages: `docs/BRAIN.md` in `quadseven/loom`. Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. File a factory fault there as `loom:factory`. Poll `gh` at most once per 5 minutes.
 
+## High availability by default
+
+Every Kubernetes workload that a change adds or alters ships highly available from its first commit. The bar:
+
+- `replicas` of 2 or more.
+- Required pod anti-affinity on `kubernetes.io/hostname`, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
+- A PodDisruptionBudget.
+- No hostname pin and no node-local state. State lives in a CNPG cluster or on replicated storage.
+- A single writer runs behind a leader lease, so a second replica waits instead of writing.
+- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
+
+The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on the workload, `# ha-exempt: <reason> (infra#N)`, naming the ticket that owns it. An exception without a ticket is a gap, not an exception.
+
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
