@@ -258,6 +258,21 @@ def _backtick_end(text: str, start: int) -> int:
     return n
 
 
+def _skip_span(text: str, start: int) -> int:
+    """The index just past the quoted or backtick span opening at `start`,
+    or `start` itself when that character opens no span. Shared by
+    `_substitution_end`, where quotes and backticks only have to be
+    stepped over."""
+    ch = text[start]
+    if ch == "'" or ch == '"':
+        end = _span_end(text, start + 1, ch)
+    elif ch == "`":
+        end = _backtick_end(text, start + 1)
+    else:
+        return start
+    return end + 1 if end < len(text) else end
+
+
 def _substitution_end(text: str, start: int) -> int:
     """The index just after the `)` closing the `$(` at `start`, or
     len(text) when it never closes. Nesting, quoting and backticks inside
@@ -270,14 +285,6 @@ def _substitution_end(text: str, start: int) -> int:
         ch = text[i]
         if ch == "\\" and i + 1 < n:
             i += 2
-        elif ch == "'" or ch == '"':
-            i = _span_end(text, i + 1, ch)
-            if i < n:
-                i += 1
-        elif ch == "`":
-            i = _backtick_end(text, i + 1)
-            if i < n:
-                i += 1
         elif text.startswith("$(", i):
             depth += 1
             i += 2
@@ -287,8 +294,51 @@ def _substitution_end(text: str, start: int) -> int:
                 return i + 1
             i += 1
         else:
-            i += 1
+            i = max(_skip_span(text, i), i + 1)
     return n
+
+
+def _append_substitution(out: list[str], line: str, start: int) -> int:
+    """Append the masked form of the `$(` substitution at `start` to `out`
+    (its inner text stays visible, recursed) and return the index just
+    after it."""
+    end = _substitution_end(line, start)
+    out.append("$(")
+    out.append(_mask_quoted_text(line[start + 2 : end - 1]))
+    out.append(")")
+    return end
+
+
+def _append_backtick_span(out: list[str], line: str, start: int) -> int:
+    """Append the masked backtick span opening at `start` to `out` (its
+    inner text stays visible, recursed) and return the index just after
+    it, or len(line) when the span never closes."""
+    end = _backtick_end(line, start + 1)
+    out.append("`")
+    out.append(_mask_quoted_text(line[start + 1 : end]))
+    if end < len(line):
+        out.append("`")
+        end += 1
+    return end
+
+
+def _append_quoted_span(out: list[str], line: str, start: int) -> int:
+    """Append the masked form of the quoted span opening at `start` to
+    `out` and return the index just after it, or len(line) when the span
+    never closes. Single-quoted content is blanked wholesale (nothing
+    expands inside it); double-quoted content is blanked by
+    `_mask_double_quoted_inner`, which keeps `$()`/backtick spans."""
+    quote = line[start]
+    end = _span_end(line, start + 1, quote)
+    out.append(quote)
+    if quote == "'":
+        out.append(" " * (end - start - 1))
+    else:
+        out.append(_mask_double_quoted_inner(line[start + 1 : end]))
+    if end < len(line):
+        out.append(quote)
+        end += 1
+    return end
 
 
 def _mask_double_quoted_inner(text: str) -> str:
@@ -304,19 +354,9 @@ def _mask_double_quoted_inner(text: str) -> str:
             out.append(text[i : i + 2])
             i += 2
         elif text.startswith("$(", i):
-            end = _substitution_end(text, i)
-            out.append("$(")
-            out.append(_mask_quoted_text(text[i + 2 : end - 1]))
-            out.append(")")
-            i = end
+            i = _append_substitution(out, text, i)
         elif text[i] == "`":
-            end = _backtick_end(text, i + 1)
-            out.append("`")
-            out.append(_mask_quoted_text(text[i + 1 : end]))
-            if end < n:
-                out.append("`")
-                end += 1
-            i = end
+            i = _append_backtick_span(out, text, i)
         else:
             out.append(" ")
             i += 1
@@ -328,11 +368,18 @@ def _mask_quoted_text(line: str) -> str:
     text inside an echo/assignment string no longer matches Rule 5, the way
     `code_part` already ignores comments. Quote characters and offsets are
     kept (`curl "$URL"` still matches through the quote after `curl`),
-    single-quoted content is blanked wholesale (nothing expands inside it),
     double-quoted content keeps its `$()`/backtick spans, and every span is
     length-preserving so the join of backslash-continued lines stays
     aligned. An unterminated span blanks to the end of the line: masking is
-    per line, like every other Rule 5 shortcut."""
+    per line, like every other Rule 5 shortcut. The blindness this buys is
+    deliberate and stated: a curl anywhere inside a quoted span stops
+    matching, including quoted code passed to `bash -c`/`eval`/`ssh` (on
+    main such a span-start curl never matched either, because the character
+    before it is a quote, not one of CURL_RE's separators; this change
+    additionally stops flagging one after a separator inside the string,
+    which #223's rule treats as text). A fully-quoted `run:`/`*-cmd:` value
+    is excluded from masking, so that shape stays checked exactly as
+    before."""
     if FULLY_QUOTED_COMMAND_FIELD_RE.match(line):
         return line
     out: list[str] = []
@@ -344,30 +391,11 @@ def _mask_quoted_text(line: str) -> str:
             out.append(line[i : i + 2])
             i += 2
         elif ch == "'" or ch == '"':
-            end = _span_end(line, i + 1, ch)
-            out.append(ch)
-            if ch == "'":
-                out.append(" " * (end - i - 1))
-            else:
-                out.append(_mask_double_quoted_inner(line[i + 1 : end]))
-            if end < n:
-                out.append(ch)
-                end += 1
-            i = end
+            i = _append_quoted_span(out, line, i)
         elif line.startswith("$(", i):
-            end = _substitution_end(line, i)
-            out.append("$(")
-            out.append(_mask_quoted_text(line[i + 2 : end - 1]))
-            out.append(")")
-            i = end
+            i = _append_substitution(out, line, i)
         elif ch == "`":
-            end = _backtick_end(line, i + 1)
-            out.append("`")
-            out.append(_mask_quoted_text(line[i + 1 : end]))
-            if end < n:
-                out.append("`")
-                end += 1
-            i = end
+            i = _append_backtick_span(out, line, i)
         else:
             out.append(ch)
             i += 1
