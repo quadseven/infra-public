@@ -182,6 +182,7 @@ class CurlTimeouts(unittest.TestCase):
         """Leave harmless prose examples alone."""
         for line in (
             'echo "Install it: curl -LsSf https://example.invalid/install.sh | sh"',
+            'echo "  Install it: curl -LsSf https://example.invalid/install.sh | sh   # then re-run ./install.sh" >&2',
             "echo 'Install it: curl -LsSf https://example.invalid/install.sh | sh'",
         ):
             with self.subTest(line=line):
@@ -191,6 +192,7 @@ class CurlTimeouts(unittest.TestCase):
         """Inspect executable substitutions even inside quoted output."""
         for line in (
             'echo "$(curl -fsS https://example.invalid)"',
+            'x="$(curl -fsS https://example.invalid)"',
             'echo `curl -fsS https://example.invalid`',
         ):
             with self.subTest(line=line):
