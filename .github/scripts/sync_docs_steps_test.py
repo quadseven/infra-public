@@ -16,24 +16,21 @@ with two mutually exclusive flags, which is a usage error on every run. Each
 case here checks an exit code from the step as written, both ways: a clean
 sync passes and a seeded one is refused.
 
-`Mint sync App token` runs the same way, against a local fake of the two
-GitHub App endpoints: the sync PR must be pushed by an App, because GitHub
-starts no pull_request checks for a push or PR made with GITHUB_TOKEN.
+The sync PR must be pushed by a GitHub App, because GitHub starts no
+pull_request checks for a push or PR made with GITHUB_TOKEN. `Check sync App
+secrets` runs the same way, and the job's step order is checked so the App key
+reaches only the SHA-pinned token action, before any fetched code runs.
 
-Python stdlib only (unittest), plus bash, git, curl and openssl.
+Python stdlib only (unittest), plus bash and git.
 
 Run: python3 .github/scripts/sync_docs_steps_test.py
 """
 
 from __future__ import annotations
 
-import base64
-import http.server
-import json
-import shutil
+import re
 import subprocess
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
@@ -45,8 +42,11 @@ SCANNER = HERE / "check_private_leaks.py"
 
 PREPARE = "Prepare sync commit and PR text"
 SCAN = "Scan sync diff and PR text"
+CHECK = "Check sync App secrets"
 MINT = "Mint sync App token"
+FETCH = "Fetch leak scanner"
 OPEN = "Open sync PR"
+SELF_CALLER = HERE.parent / "workflows" / "self-sync.public-repo-docs.yml"
 
 
 def git(cwd: Path, *args: str) -> None:
@@ -123,158 +123,110 @@ class SyncScan(unittest.TestCase):
 # fmt: on
 
 
-class FakeGitHub:
-    """A local stand-in for the two GitHub App endpoints the mint step calls.
-    Records each request so a test can read the JWT and the token request."""
-
-    def __init__(self, installed: bool = True) -> None:
-        self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
-        fake = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args: object) -> None:
-                pass
-
-            def reply(self, code: int, payload: dict[str, object]) -> None:
-                body = json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def record(self) -> None:
-                size = int(self.headers.get("Content-Length") or 0)
-                fake.requests.append((self.command, self.path, dict(self.headers), self.rfile.read(size)))
-
-            def do_GET(self) -> None:
-                self.record()
-                if self.path == "/repos/quadseven/target/installation" and installed:
-                    self.reply(200, {"id": 4242})
-                else:
-                    self.reply(404, {"message": "Not Found"})
-
-            def do_POST(self) -> None:
-                self.record()
-                if self.path == "/app/installations/4242/access_tokens":
-                    self.reply(201, {"token": "ghs_minted_by_the_fake"})
-                else:
-                    self.reply(404, {"message": "Not Found"})
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
+STEP_HEAD = re.compile(r"^      - name: (.+)$", re.M)
 
 
-def b64url_decode(part: str) -> bytes:
-    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+def steps(text: str) -> list[tuple[str, str]]:
+    """(name, body) for each step of the sync job, in file order."""
+    heads = list(STEP_HEAD.finditer(text))
+    return [
+        (m.group(1).strip().strip("\"'"), text[m.start() : heads[i + 1].start() if i + 1 < len(heads) else len(text)])
+        for i, m in enumerate(heads)
+    ]
 
 
-@unittest.skipUnless(shutil.which("openssl") and shutil.which("curl"), "needs openssl and curl")
-class MintAppToken(unittest.TestCase):
-    """`Mint sync App token`: a sync PR pushed with GITHUB_TOKEN starts none of
-    the target repo's pull_request checks, so a required check never reports
-    and the PR never merges. The step mints an App token when the App secrets
-    are passed, warns and falls back when neither is, and fails otherwise."""
+class AppSecrets(unittest.TestCase):
+    """`Check sync App secrets`, run as written. A sync PR pushed with
+    GITHUB_TOKEN starts none of the target repo's pull_request checks, so a
+    required check never reports and the PR never merges. Both secrets: use
+    the App. Neither: warn and fall back. One: fail."""
 
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.work = Path(tmp.name)
-        self.output = self.work / "github_output"
-        self.output.write_text("")
-        key = self.work / "app.pem"
-        subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
-        self.key_file = key
-        self.key = key.read_text()
-        self.mint = step_script(MINT, WORKFLOW.read_text())
+    def check(self, has_client_id: str, has_key: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "github_output"
+            out.write_text("")
+            done = run(
+                step_script(CHECK, WORKFLOW.read_text()),
+                {"HAS_CLIENT_ID": has_client_id, "HAS_KEY": has_key, "GITHUB_OUTPUT": str(out)},
+            )
+            return done, out.read_text()
 
-    def run_mint(self, api: str, app_id: str, app_key: str) -> subprocess.CompletedProcess[str]:
-        return run(
-            self.mint,
-            {
-                "APP_ID": app_id,
-                "APP_KEY": app_key,
-                "REPO": "quadseven/target",
-                "API_URL": api,
-                "GITHUB_OUTPUT": str(self.output),
-            },
-            cwd=str(self.work),
-        )
-
-    def fake(self, installed: bool = True) -> FakeGitHub:
-        gh = FakeGitHub(installed)
-        self.addCleanup(gh.close)
-        return gh
-
-    def test_no_app_secrets_warns_and_leaves_github_token(self):
-        gh = self.fake()
-        done = self.run_mint(gh.url, "", "")
+    def test_both_secrets_use_the_app(self):
+        done, out = self.check("true", "true")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("::warning title=sync PR uses GITHUB_TOKEN::", done.stdout)
-        self.assertEqual(self.output.read_text(), "", "no token output means Open sync PR uses github.token")
-        self.assertEqual(gh.requests, [], "no App, no API call")
-
-    def test_app_secrets_mint_a_scoped_token(self):
-        gh = self.fake()
-        done = self.run_mint(gh.url, "123456", self.key)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(self.output.read_text(), "token=ghs_minted_by_the_fake\n")
-        self.assertIn("::add-mask::ghs_minted_by_the_fake", done.stdout)
+        self.assertEqual(out, "use_app=true\n")
         self.assertNotIn("::warning", done.stdout)
 
-        (get_method, get_path, headers, _), (post_method, post_path, _, body) = gh.requests
-        self.assertEqual((get_method, get_path), ("GET", "/repos/quadseven/target/installation"))
-        self.assertEqual((post_method, post_path), ("POST", "/app/installations/4242/access_tokens"))
-        # The token is scoped to the target repo and the sync's two permissions.
-        self.assertEqual(
-            json.loads(body),
-            {"repositories": ["target"], "permissions": {"contents": "write", "pull_requests": "write"}},
-        )
-        # The JWT names the App, is short-lived, and is signed by the App key.
-        jwt = headers["Authorization"].removeprefix("Bearer ")
-        head, claims, sig = jwt.split(".")
-        self.assertEqual(json.loads(b64url_decode(head)), {"alg": "RS256", "typ": "JWT"})
-        payload = json.loads(b64url_decode(claims))
-        self.assertEqual(payload["iss"], "123456")
-        self.assertLessEqual(payload["exp"] - payload["iat"], 600)
-        pub = self.work / "app.pub"
-        subprocess.run(["openssl", "rsa", "-in", str(self.key_file), "-pubout", "-out", str(pub)], check=True, capture_output=True)
-        (self.work / "signed").write_text(f"{head}.{claims}")
-        (self.work / "sig").write_bytes(b64url_decode(sig))
-        verified = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(self.work / "sig"), str(self.work / "signed")],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+    def test_no_secrets_warn_and_fall_back_to_github_token(self):
+        done, out = self.check("false", "false")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(out, "use_app=false\n")
+        self.assertIn("::warning title=sync PR uses GITHUB_TOKEN::", done.stdout)
 
-    def test_only_one_app_secret_fails(self):
-        gh = self.fake()
-        for app_id, app_key in (("123456", ""), ("", self.key)):
-            done = self.run_mint(gh.url, app_id, app_key)
+    def test_one_secret_fails(self):
+        for pair in (("true", "false"), ("false", "true")):
+            done, out = self.check(*pair)
             self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-            self.assertIn("only one of DOCS_SYNC_APP_ID and DOCS_SYNC_APP_KEY", done.stdout)
-        self.assertEqual(self.output.read_text(), "")
+            self.assertIn("only one of DOCS_SYNC_APP_CLIENT_ID and DOCS_SYNC_APP_KEY", done.stdout)
+            self.assertEqual(out, "")
 
-    def test_an_app_not_installed_on_the_repo_fails_instead_of_falling_back(self):
-        done = self.run_mint(self.fake(installed=False).url, "123456", self.key)
-        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("not installed on quadseven/target", done.stdout)
-        self.assertEqual(self.output.read_text(), "")
+
+class KeyExposure(unittest.TestCase):
+    """The App key reaches one step only, a SHA-pinned token action that runs
+    before any code fetched at run time. Fetched code (the leak scanner) is
+    taken at this workflow's own commit, and every later step sees only the
+    scoped token."""
+
+    def setUp(self) -> None:
+        self.text = WORKFLOW.read_text()
+        self.steps = steps(self.text)
+        self.names = [name for name, _ in self.steps]
+        self.body = dict(self.steps)
+
+    def test_only_the_token_action_reads_the_key_value(self):
+        readers = [n for n, b in self.steps if "secrets.DOCS_SYNC_APP_KEY" in b]
+        self.assertEqual(readers, [CHECK, MINT])
+        # The check step sees a boolean, never the value.
+        self.assertIn("HAS_KEY: ${{ secrets.DOCS_SYNC_APP_KEY != '' }}", self.body[CHECK])
+        self.assertIn("private-key: ${{ secrets.DOCS_SYNC_APP_KEY }}", self.body[MINT])
+        self.assertNotIn("run:", self.body[MINT])
+
+    def test_the_token_action_is_sha_pinned_and_scoped(self):
+        mint = self.body[MINT]
+        self.assertRegex(mint, r"uses: actions/create-github-app-token@[0-9a-f]{40} # v\d+\.\d+\.\d+")
+        self.assertIn("repositories: ${{ github.repository }}", mint)
+        self.assertIn("permission-contents: write", mint)
+        self.assertIn("permission-pull-requests: write", mint)
+        self.assertEqual(len(re.findall(r"^\s+permission-", mint, re.M)), 2, "no permission beyond the two")
+
+    def test_the_token_is_minted_before_any_fetched_code(self):
+        self.assertLess(self.names.index(CHECK), self.names.index(MINT))
+        self.assertLess(self.names.index(MINT), self.names.index(FETCH))
+        self.assertLess(self.names.index(MINT), self.names.index(SCAN))
+
+    def test_the_scanner_is_fetched_at_this_workflows_own_commit(self):
+        fetch = self.body[FETCH]
+        self.assertIn("repository: ${{ job.workflow_repository }}", fetch)
+        self.assertIn("ref: ${{ job.workflow_sha }}", fetch)
+        self.assertNotIn("ref: main", fetch)
+        self.assertIn("persist-credentials: false", fetch)
 
     def test_open_step_pushes_and_calls_gh_with_the_minted_token(self):
         # The fallback lives in the expression, the push in the script: both
         # must read GH_TOKEN, or the App token is minted and never used.
-        text = WORKFLOW.read_text()
-        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token || github.token }}", text)
-        open_pr = step_script(OPEN, text)
+        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token || github.token }}", self.body[OPEN])
+        open_pr = step_script(OPEN, self.text)
         self.assertIn('git push -f "https://x-access-token:${GH_TOKEN}@', open_pr)
         self.assertNotIn("git push -f origin", open_pr)
+
+    def test_callers_pass_secrets_by_name_not_inherit(self):
+        # `secrets: inherit` would hand this cross-repo workflow every secret
+        # the caller holds. The documented caller and this repo's own caller
+        # name the two secrets, or none.
+        inherit = re.compile(r"^[#\s]*secrets:\s*inherit\s*$", re.M)
+        self.assertIsNone(inherit.search(self.text), "the documented caller uses secrets: inherit")
+        self.assertIn("#         DOCS_SYNC_APP_KEY: ${{ secrets.DOCS_SYNC_APP_KEY }}", self.text)
+        self.assertIsNone(inherit.search(SELF_CALLER.read_text()), "this repo's caller uses secrets: inherit")
 
 
 if __name__ == "__main__":
