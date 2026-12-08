@@ -16,6 +16,11 @@ with two mutually exclusive flags, which is a usage error on every run. Each
 case here checks an exit code from the step as written, both ways: a clean
 sync passes and a seeded one is refused.
 
+The sync PR must be pushed by a GitHub App, because GitHub starts no
+pull_request checks for a push or PR made with GITHUB_TOKEN. `Check sync App
+secrets` runs the same way, and the job's step order is checked so the App key
+reaches only the SHA-pinned token action, before any fetched code runs.
+
 Python stdlib only (unittest), plus bash and git.
 
 Run: python3 .github/scripts/sync_docs_steps_test.py
@@ -23,6 +28,7 @@ Run: python3 .github/scripts/sync_docs_steps_test.py
 
 from __future__ import annotations
 
+import re
 import subprocess
 import tempfile
 import unittest
@@ -36,6 +42,11 @@ SCANNER = HERE / "check_private_leaks.py"
 
 PREPARE = "Prepare sync commit and PR text"
 SCAN = "Scan sync diff and PR text"
+CHECK = "Check sync App secrets"
+MINT = "Mint sync App token"
+FETCH = "Fetch leak scanner"
+OPEN = "Open sync PR"
+SELF_CALLER = HERE.parent / "workflows" / "self-sync.public-repo-docs.yml"
 
 
 def git(cwd: Path, *args: str) -> None:
@@ -110,6 +121,112 @@ class SyncScan(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("leak scanner was not fetched", done.stdout)
 # fmt: on
+
+
+STEP_HEAD = re.compile(r"^      - name: (.+)$", re.M)
+
+
+def steps(text: str) -> list[tuple[str, str]]:
+    """(name, body) for each step of the sync job, in file order."""
+    heads = list(STEP_HEAD.finditer(text))
+    return [
+        (m.group(1).strip().strip("\"'"), text[m.start() : heads[i + 1].start() if i + 1 < len(heads) else len(text)])
+        for i, m in enumerate(heads)
+    ]
+
+
+class AppSecrets(unittest.TestCase):
+    """`Check sync App secrets`, run as written. A sync PR pushed with
+    GITHUB_TOKEN starts none of the target repo's pull_request checks, so a
+    required check never reports and the PR never merges. Both secrets: use
+    the App. Neither: warn and fall back. One: fail."""
+
+    def check(self, has_client_id: str, has_key: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "github_output"
+            out.write_text("")
+            done = run(
+                step_script(CHECK, WORKFLOW.read_text()),
+                {"HAS_CLIENT_ID": has_client_id, "HAS_KEY": has_key, "GITHUB_OUTPUT": str(out)},
+            )
+            return done, out.read_text()
+
+    def test_both_secrets_use_the_app(self):
+        done, out = self.check("true", "true")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(out, "use_app=true\n")
+        self.assertNotIn("::warning", done.stdout)
+
+    def test_no_secrets_warn_and_fall_back_to_github_token(self):
+        done, out = self.check("false", "false")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(out, "use_app=false\n")
+        self.assertIn("::warning title=sync PR uses GITHUB_TOKEN::", done.stdout)
+
+    def test_one_secret_fails(self):
+        for pair in (("true", "false"), ("false", "true")):
+            done, out = self.check(*pair)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("only one of DOCS_SYNC_APP_CLIENT_ID and DOCS_SYNC_APP_KEY", done.stdout)
+            self.assertEqual(out, "")
+
+
+class KeyExposure(unittest.TestCase):
+    """The App key reaches one step only, a SHA-pinned token action that runs
+    before any code fetched at run time. Fetched code (the leak scanner) is
+    taken at this workflow's own commit, and every later step sees only the
+    scoped token."""
+
+    def setUp(self) -> None:
+        self.text = WORKFLOW.read_text()
+        self.steps = steps(self.text)
+        self.names = [name for name, _ in self.steps]
+        self.body = dict(self.steps)
+
+    def test_only_the_token_action_reads_the_key_value(self):
+        readers = [n for n, b in self.steps if "secrets.DOCS_SYNC_APP_KEY" in b]
+        self.assertEqual(readers, [CHECK, MINT])
+        # The check step sees a boolean, never the value.
+        self.assertIn("HAS_KEY: ${{ secrets.DOCS_SYNC_APP_KEY != '' }}", self.body[CHECK])
+        self.assertIn("private-key: ${{ secrets.DOCS_SYNC_APP_KEY }}", self.body[MINT])
+        self.assertNotIn("run:", self.body[MINT])
+
+    def test_the_token_action_is_sha_pinned_and_scoped(self):
+        mint = self.body[MINT]
+        self.assertRegex(mint, r"uses: actions/create-github-app-token@[0-9a-f]{40} # v\d+\.\d+\.\d+")
+        self.assertIn("repositories: ${{ github.repository }}", mint)
+        self.assertIn("permission-contents: write", mint)
+        self.assertIn("permission-pull-requests: write", mint)
+        self.assertEqual(len(re.findall(r"^\s+permission-", mint, re.M)), 2, "no permission beyond the two")
+
+    def test_the_token_is_minted_before_any_fetched_code(self):
+        self.assertLess(self.names.index(CHECK), self.names.index(MINT))
+        self.assertLess(self.names.index(MINT), self.names.index(FETCH))
+        self.assertLess(self.names.index(MINT), self.names.index(SCAN))
+
+    def test_the_scanner_is_fetched_at_this_workflows_own_commit(self):
+        fetch = self.body[FETCH]
+        self.assertIn("repository: ${{ job.workflow_repository }}", fetch)
+        self.assertIn("ref: ${{ job.workflow_sha }}", fetch)
+        self.assertNotIn("ref: main", fetch)
+        self.assertIn("persist-credentials: false", fetch)
+
+    def test_open_step_pushes_and_calls_gh_with_the_minted_token(self):
+        # The fallback lives in the expression, the push in the script: both
+        # must read GH_TOKEN, or the App token is minted and never used.
+        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token || github.token }}", self.body[OPEN])
+        open_pr = step_script(OPEN, self.text)
+        self.assertIn('git push -f "https://x-access-token:${GH_TOKEN}@', open_pr)
+        self.assertNotIn("git push -f origin", open_pr)
+
+    def test_callers_pass_secrets_by_name_not_inherit(self):
+        # `secrets: inherit` would hand this cross-repo workflow every secret
+        # the caller holds. The documented caller and this repo's own caller
+        # name the two secrets, or none.
+        inherit = re.compile(r"^[#\s]*secrets:\s*inherit\s*$", re.M)
+        self.assertIsNone(inherit.search(self.text), "the documented caller uses secrets: inherit")
+        self.assertIn("#         DOCS_SYNC_APP_KEY: ${{ secrets.DOCS_SYNC_APP_KEY }}", self.text)
+        self.assertIsNone(inherit.search(SELF_CALLER.read_text()), "this repo's caller uses secrets: inherit")
 
 
 if __name__ == "__main__":

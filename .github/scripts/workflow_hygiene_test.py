@@ -49,7 +49,7 @@ class DocsSyncLeakScan(unittest.TestCase):
         workflow = Path(__file__).parents[1] / "workflows/sync.public-repo-docs.yml"
         text = workflow.read_text()
         scan_start = text.index("      - name: Scan sync diff and PR text")
-        push = text.index("git push -f origin", scan_start)
+        push = text.index("git push -f ", scan_start)
         scan_step = text[scan_start:push]
         self.assertIn("check_private_leaks.py", scan_step)
         self.assertIn("--diff", scan_step)
