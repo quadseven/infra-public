@@ -17,9 +17,20 @@ name: sync · public-repo docs
 # version; anything else is left alone, with a warning that says how to adopt
 # the marker (infra#3803).
 #
+# The sync PR is pushed and opened with a GitHub App installation token when
+# the caller passes DOCS_SYNC_APP_ID and DOCS_SYNC_APP_KEY. GitHub starts no
+# pull_request or push workflow for a push or PR made with GITHUB_TOKEN, so a
+# sync PR opened that way never ran the target repo's required checks and sat
+# unmergeable ("Required status check ... is expected") until someone closed
+# and reopened it by hand. An App's push and PR do start them. Without the two
+# secrets the job falls back to GITHUB_TOKEN and says so with a ::warning; with
+# only one of them, or an App that cannot mint a token for this repo, it fails
+# instead of quietly opening a PR that can never merge.
+#
 # Consumed cross-repo as
 # uses: quadseven/infra-public/.github/workflows/sync.public-repo-docs.yml@<sha>
-# Caller grants contents: write, pull-requests: write.
+# Caller grants contents: write, pull-requests: write, and passes the App
+# secrets (`secrets: inherit`, or the two names below explicitly).
 #
 # Example caller (5-line thin wrapper in the consuming repo):
 #   on:
@@ -29,6 +40,7 @@ name: sync · public-repo docs
 #     sync:
 #       uses: quadseven/infra-public/.github/workflows/sync.public-repo-docs.yml@<sha>
 #       permissions: { contents: write, pull-requests: write }
+#       secrets: inherit
 
 on:
   workflow_call:
@@ -48,6 +60,13 @@ on:
         required: false
         type: string
         default: "chore"
+    secrets:
+      DOCS_SYNC_APP_ID:
+        description: "Id of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Optional: without it the job falls back to GITHUB_TOKEN with a warning."
+        required: false
+      DOCS_SYNC_APP_KEY:
+        description: "PEM private key of that App. Required when DOCS_SYNC_APP_ID is set."
+        required: false
 
 permissions:
   contents: write
@@ -62,6 +81,9 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: target
+          # The push in `Open sync PR` carries its own credential (the App
+          # token when there is one), so nothing is left in .git/config.
+          persist-credentials: false
 
       - name: Checkout canonical docs
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -205,18 +227,61 @@ jobs:
           python3 "$SCANNER" --diff "$base...HEAD"
           python3 "$SCANNER" --text-file ../pr-text.txt
 
+      # After the scan, so a refused sync never mints a token. Writes `token`
+      # only when the App minted one; the next step falls back to GITHUB_TOKEN
+      # on an empty output. sync_docs_steps_test.py runs this script as written.
+      - name: Mint sync App token
+        id: app
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          APP_ID: ${{ secrets.DOCS_SYNC_APP_ID }}
+          APP_KEY: ${{ secrets.DOCS_SYNC_APP_KEY }}
+          REPO: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APP_ID" ] && [ -z "$APP_KEY" ]; then
+            echo "::warning title=sync PR uses GITHUB_TOKEN::DOCS_SYNC_APP_ID and DOCS_SYNC_APP_KEY are not passed, so this sync PR is pushed with GITHUB_TOKEN and GitHub starts none of its pull_request checks. A required check then never reports and the PR cannot merge until an App or a person closes and reopens it. Pass the App secrets (secrets: inherit) to fix."
+            exit 0
+          fi
+          if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
+            echo "::error::only one of DOCS_SYNC_APP_ID and DOCS_SYNC_APP_KEY is set; pass both or neither"
+            exit 1
+          fi
+          b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          head=$(printf '{"alg":"RS256","typ":"JWT"}' | b64)
+          claims=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$APP_ID" | b64)
+          sig=$(printf '%s.%s' "$head" "$claims" | openssl dgst -sha256 -sign <(printf '%s\n' "$APP_KEY") | b64)
+          api() { curl -fsS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $head.$claims.$sig" -H "Accept: application/vnd.github+json" "$@"; }
+          field() { python3 -c 'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(v) if v else sys.exit(1)' "$1"; }
+          if ! inst=$(api "$API_URL/repos/$REPO/installation" | field id); then
+            echo "::error::the DOCS_SYNC App is not installed on $REPO, or its id or key is wrong"
+            exit 1
+          fi
+          # Scoped down to this one repo and the two permissions the sync uses.
+          req=$(printf '{"repositories":["%s"],"permissions":{"contents":"write","pull_requests":"write"}}' "${REPO#*/}")
+          if ! token=$(api -X POST -d "$req" "$API_URL/app/installations/$inst/access_tokens" | field token); then
+            echo "::error::the DOCS_SYNC App could not mint a contents and pull_requests write token for $REPO"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
       - name: Open sync PR
         if: steps.diff.outputs.changed == 'true'
         working-directory: target
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           BRANCH: ${{ inputs.branch }}
           LABEL: ${{ inputs.pr_label }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           title=$(cat ../pr-title.txt)
           body=$(cat ../pr-body.txt)
-          git push -f origin "$BRANCH"
+          # GH_TOKEN makes the push the App's push when the App minted one.
+          git push -f "https://x-access-token:${GH_TOKEN}@${GITHUB_SERVER_URL#https://}/${REPO}.git" "$BRANCH"
 
           existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' || true)
           if [[ -n "$existing" && "$existing" != "null" ]]; then

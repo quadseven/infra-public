@@ -449,3 +449,10 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/sync_docs
 | `runner` | string | no | `ubuntu-latest` | Runner label/pool (caller picks per tier policy). |
 | `branch` | string | no | `chore/sync-public-repo-docs` | Branch name used for the sync PR. |
 | `pr_label` | string | no | `chore` | Label applied to the opened PR. Skipped silently if the label doesn't exist in the target repo. |
+
+### Secrets
+
+| Name | Required | Description |
+| --- | --- | --- |
+| `DOCS_SYNC_APP_ID` | no | Id of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Optional: without it the job falls back to GITHUB_TOKEN with a warning. |
+| `DOCS_SYNC_APP_KEY` | no | PEM private key of that App. Required when DOCS_SYNC_APP_ID is set. |
