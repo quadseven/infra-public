@@ -208,9 +208,9 @@ Every agent writes PRs that pass `Grug - Chief` and `Grug - Elder` on the first 
 Every Kubernetes workload that a change adds or alters ships highly available from its first commit. The bar:
 
 - `replicas` of 2 or more.
-- Required pod anti-affinity on `kubernetes.io/hostname`, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
+- Required pod anti-affinity on the node hostname topology key, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
 - A PodDisruptionBudget.
-- No hostname pin and no node-local state. State lives in a CNPG cluster or on replicated storage.
+- No hostname pin and no node-local state. State lives in a replicated database cluster or on replicated storage.
 - A single writer runs behind a leader lease, so a second replica waits instead of writing.
 - Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
 

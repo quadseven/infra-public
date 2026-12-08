@@ -107,5 +107,25 @@ class ReadmeStandardTest(unittest.TestCase):
                 self.assertIn(fact, self.text)
 
 
+class SyncedTemplatesPassConsumerScans(unittest.TestCase):
+    """The synced public-repo templates land verbatim in every public repo.
+
+    Consumer repos run their own topology scanners, which refuse named cluster
+    components and well-known cluster label domains. One such word in a
+    template fails every consumer's weekly sync PR, so the
+    templates describe the rule in generic words instead.
+    """
+
+    TEMPLATES = ("AGENTS.md", "CLAUDE.md")
+    REFUSED = re.compile(r"\bCNPG\b|\bkubernetes\.io/", re.I)
+
+    def test_no_template_names_a_cluster_component(self):
+        for name in self.TEMPLATES:
+            text = (ROOT / "templates" / "public-repo" / name).read_text(encoding="utf-8")
+            for number, line in enumerate(text.splitlines(), 1):
+                with self.subTest(file=name, line=number):
+                    self.assertIsNone(self.REFUSED.search(line), line)
+
+
 if __name__ == "__main__":
     unittest.main()
