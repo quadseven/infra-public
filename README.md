@@ -136,10 +136,6 @@ Open work is tracked in the [repository goal](https://github.com/quadseven/infra
 
 ## Contributing
 
-## Documentation
-
-- [How to file a ticket for the free-lane queue](docs/crush-free-queue.md)
-
 Changes land through a pull request; direct pushes to `main` are refused.
 A pull request must pass the leak scan, the CI config freshness check,
 CodeQL, the workflow checks in the validation contract and review by
@@ -151,3 +147,5 @@ python3 .github/scripts/check_private_leaks.py --staged
 ```
 
 Read [AGENTS.md](AGENTS.md) first: this repository is public.
+
+See also: [How to file a ticket for the free-lane queue](docs/crush-free-queue.md)
