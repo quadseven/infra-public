@@ -11,16 +11,16 @@ The free-lane queue processes tickets labelled `crush:free` in four public repos
 
 A ticket body must have these four level-2 headings in order:
 
-### Task
+## Task
 What the work is, in one or two sentences.
 
-### Context
+## Context
 Background the worker needs: links, constraints, and any files to read.
 
-### Acceptance
+## Acceptance
 Checkbox items written as read-backs. Each box names the observation that proves the work is done. The worker ticks them; the closer verifies them.
 
-### Source
+## Source
 Who filed the ticket and why (for example: "Rex PM session, end-to-end proof of free-lane intake").
 
 ## What gets rejected
