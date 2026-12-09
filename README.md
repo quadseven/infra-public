@@ -147,3 +147,5 @@ python3 .github/scripts/check_private_leaks.py --staged
 ```
 
 Read [AGENTS.md](AGENTS.md) first: this repository is public.
+
+See also: [How to file a ticket for the free-lane queue](docs/crush-free-queue.md)
