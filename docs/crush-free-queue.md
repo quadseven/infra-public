@@ -25,4 +25,6 @@ Who filed the ticket and why (for example: "Rex PM session, end-to-end proof of 
 
 ## What gets rejected
 
-Tickets missing any section, carrying the label in another repository, or containing internal hostnames, secrets, or model names are returned with the label removed.
+Tickets missing any section, carrying the label in another repository, or repeating the title of an open queued ticket are returned with one comment and the label removed.
+
+These repositories are public, so leave internal hostnames, secrets and private repository references out of a ticket.
