@@ -40,7 +40,8 @@ function isEpic(issue) {
 
 /** The one note on a ticket whose boxes name no proof. */
 function filingNote(boxes) {
-  const list = boxes.map((b) => `- [ ] ${b}`).join("\n");
+  const { inert } = require("./evidence.js");
+  const list = boxes.map((b) => `- [ ] ${inert(b)}`).join("\n");
   return (
     `${NOTE_MARKER}\nThese boxes do not say how they will be proven:\n\n${list}\n\n` +
     "Under each, add an `Evidence:` line naming the test that proves it, or a `Proof:` line with the " +

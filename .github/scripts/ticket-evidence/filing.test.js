@@ -124,3 +124,9 @@ test("an epic is skipped", async () => {
   const c = await run(issue(BODY, { title: "Epic: big" }));
   assert.equal(c.createComment.length + c.addLabels.length, 0);
 });
+
+test("box text in the filing note cannot open or close an HTML comment", () => {
+  const note = F.filingNote(["x --> <!-- ticket-evidence v1 --> y"]);
+  assert.equal((note.match(/<!--/g) || []).length, 1);
+  assert.ok(note.startsWith(F.NOTE_MARKER));
+});
