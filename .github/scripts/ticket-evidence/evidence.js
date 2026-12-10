@@ -257,8 +257,10 @@ function clip(text) {
  *   source: one line naming where the evidence came from, with links.
  * @returns {string}
  */
-function evidenceComment({ source, result, decision }) {
+function evidenceComment({ source, result, decision, kind = "refs" }) {
   const parts = [MARKER, `Ticket evidence from ${source}.`];
+  const block = pendingBlock(result.pending, kind);
+  if (block) parts.push(block);
   if (result.ticked.length) {
     parts.push("Ticked:\n\n" + result.ticked.map((t) => `- [x] ${t.text}\n  Evidence: ${clip(t.evidence)}`).join("\n"));
   }
@@ -272,8 +274,129 @@ function evidenceComment({ source, result, decision }) {
   return parts.join("\n\n");
 }
 
+// --- pending proofs --------------------------------------------------------
+//
+// An unticked quote with a `Proof:` command is a live box to run after a
+// deploy. The workflow records it in its own evidence comment, in a block
+// only the workflow identity writes, and the proof runner reads commands back
+// only from there: never from the ticket body, which anyone who can edit the
+// ticket could change.
+
+const PENDING_RE = /<!-- ticket-evidence:pending ([A-Za-z0-9+/=]+) -->/;
+const FAILED_MARKER = "<!-- ticket-evidence:proof-failed";
+const OUTPUT_WIDTH = 1500;
+// The label on a ticket with a recorded proof still to run.
+const PROOF_LABEL = "awaiting-proof";
+// The identity the workflow token writes as; only its records are read back.
+const WORKFLOW_LOGIN = "github-actions[bot]";
+
+/** The machine block for an evidence comment that leaves proofs pending. */
+function pendingBlock(pending, kind) {
+  const list = (pending || []).map((p) => ({ text: p.text, proof: p.proof }));
+  if (!list.length) return "";
+  const data = Buffer.from(JSON.stringify({ kind, proofs: list }), "utf8").toString("base64");
+  return `<!-- ticket-evidence:pending ${data} -->`;
+}
+
+/**
+ * The pending proofs of a ticket, read only from comments the workflow
+ * identity wrote with the evidence marker first. A later record for the same
+ * box replaces an earlier one. Kind is "part-of" when any record came from a
+ * `Part of` link, so a proof run never closes a slice's parent.
+ *
+ * @param {Array<{user?: {login?: string}, body?: string}>} comments oldest first
+ * @param {string} login the workflow identity, e.g. github-actions[bot]
+ * @returns {{kind: string, proofs: Array<{text: string, proof: string}>}}
+ */
+function readPending(comments, login) {
+  const byBox = new Map();
+  let kind = "refs";
+  for (const c of comments || []) {
+    if (!c || !c.user || c.user.login !== login) continue;
+    const body = c.body || "";
+    if (!body.startsWith(MARKER)) continue;
+    const m = PENDING_RE.exec(body);
+    if (!m) continue;
+    let data;
+    try {
+      data = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+    } catch {
+      continue;
+    }
+    if (data.kind === "part-of") kind = "part-of";
+    for (const p of data.proofs || []) {
+      if (p && typeof p.text === "string" && typeof p.proof === "string") byBox.set(norm(p.text), p);
+    }
+  }
+  return { kind, proofs: [...byBox.values()] };
+}
+
+/**
+ * The runnable command of a `Proof:` field: the text of its first code span.
+ * Prose (`Proof: read the realm ledger`) and `Proof: decree <id>` are not
+ * runnable here and return "".
+ */
+function proofCommand(proof) {
+  const m = /`([^`\n]+)`/.exec(String(proof || ""));
+  return m ? m[1].trim() : "";
+}
+
+/** The pending proofs still worth running: runnable, and their box still unticked. */
+function dueProofs(body, proofs) {
+  const open = new Set();
+  for (const line of String(body || "").split("\n")) {
+    const box = /^\s*[-*]\s+\[ \]\s+(.*)$/.exec(line);
+    if (box) open.add(norm(box[1]));
+  }
+  return (proofs || [])
+    .map((p) => ({ ...p, command: proofCommand(p.proof) }))
+    .filter((p) => p.command && open.has(norm(p.text)));
+}
+
+function tail(text) {
+  const t = String(text || "").trim();
+  return t.length > OUTPUT_WIDTH ? "..." + t.slice(-(OUTPUT_WIDTH - 3)) : t;
+}
+
+/** Evidence text for a proof that passed: the command and the end of its output. */
+function proofEvidence(command, output) {
+  const last = tail(output).split("\n").filter((l) => l.trim()).slice(-3).join(" / ");
+  return `\`${command}\` exited 0 after deploy: ${last || "(no output)"}`;
+}
+
+/**
+ * The one comment for proofs that failed, with a hash of their outputs so a
+ * repeat failure with the same output is not posted again.
+ */
+function failureComment(failed, source) {
+  const parts = failed.map((f) =>
+    `- [ ] ${f.text}\n  Proof: \`${f.command}\` exited ${f.exit}:\n\n\`\`\`\n${tail(f.output)}\n\`\`\``);
+  const key = require("crypto").createHash("sha256")
+    .update(failed.map((f) => `${f.text}\n${f.exit}\n${f.output}`).join("\n"))
+    .digest("hex").slice(0, 16);
+  return `${FAILED_MARKER} ${key} -->\nProof run after ${source} failed; the box stays open:\n\n${parts.join("\n\n")}`;
+}
+
+/** True when the newest proof-failure comment carries the same hash. */
+function sameFailure(comments, login, text) {
+  const key = (/proof-failed ([0-9a-f]+) -->/.exec(text) || [])[1];
+  const prior = (comments || []).filter((c) => c && c.user && c.user.login === login
+    && (c.body || "").startsWith(FAILED_MARKER));
+  const last = prior[prior.length - 1];
+  return Boolean(key && last && (last.body || "").includes(`proof-failed ${key} -->`));
+}
+
 module.exports = {
   MARKER,
+  PROOF_LABEL,
+  WORKFLOW_LOGIN,
+  pendingBlock,
+  readPending,
+  proofCommand,
+  dueProofs,
+  proofEvidence,
+  failureComment,
+  sameFailure,
   HOLD_LABELS,
   norm,
   parseLinks,

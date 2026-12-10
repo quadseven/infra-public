@@ -7,13 +7,18 @@ name: ticket evidence
 # evidence comment from a member or a fleet App bot does the same for the
 # ticket it sits on. See ticket-evidence.yml for the mechanism.
 #
-# The job-level `if` keeps ordinary comments from starting a runner.
+# The job-level `if` keeps ordinary comments from starting a runner. The
+# schedule runs the recorded `Proof:` commands of open tickets.
 
 on:
   pull_request:
     types: [closed]
   issue_comment:
     types: [created]
+  # Recorded `Proof:` commands run every six hours; nothing here deploys.
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
 
 permissions:
   issues: write
@@ -25,7 +30,8 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.merged) ||
       (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
-       startsWith(github.event.comment.body, '## Ticket evidence'))
+       startsWith(github.event.comment.body, '## Ticket evidence')) ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ticket-evidence.yml
     with:
       allowed-authors: agent-anthropic-claude-code,agent-nvidia-spark,agent-free-models,agent-zai-glm,agent-openai-codex
