@@ -1,0 +1,44 @@
+name: check · ticket evidence
+
+# Gates the ticket evidence engine (.github/scripts/ticket-evidence/) and the
+# reusable that runs it (ticket-evidence.yml) behind their node test suites:
+# the reusable edits and closes tickets in production. The
+# workflow suite runs the reusable's real script step against fakes. Node
+# stdlib test runner only, no npm runtime dependency.
+
+on:
+  pull_request:
+    paths:
+      - ".github/scripts/ticket-evidence/**"
+      - ".github/scripts/close-completeness/parse.js"
+      - ".github/workflows/ticket-evidence.yml"
+      - ".github/workflows/check.ticket-evidence.yml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/scripts/ticket-evidence/**"
+      - ".github/scripts/close-completeness/parse.js"
+      - ".github/workflows/ticket-evidence.yml"
+
+permissions:
+  contents: read
+
+# Cancel superseded runs - only the latest commit's state matters, and
+# there is no scheduled run here to preserve.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+      - name: "node --test"
+        run: node --test .github/scripts/ticket-evidence/evidence.test.js .github/scripts/ticket-evidence/workflow.test.js

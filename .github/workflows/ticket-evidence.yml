@@ -1,0 +1,151 @@
+name: _reusable · ticket evidence
+
+# Ticks a ticket's acceptance boxes from quoted evidence and closes the ticket
+# when no box is left (the ticket evidence spec in the private tracker). Two sources of evidence:
+#
+# - a merged pull request whose body carries a `## Ticket evidence` section,
+#   quoting each box of a linked ticket with an `Evidence:` line;
+# - an issue comment that opens with `## Ticket evidence`, from an author the
+#   caller allows (a repository member, or a fleet App bot it names).
+#
+# A box ticks only on an exact quote with evidence. `Part of` only ticks;
+# `Refs` and closing keywords may close. Open sub-issues and hold labels keep
+# a ticket open. The close-completeness guard stays as the backstop: a close
+# made here is one its parser lets stand.
+#
+# The engine lives in .github/scripts/ticket-evidence/evidence.js (pure,
+# node --test). This step is the GitHub I/O around it.
+#
+# Caller (one file per repository):
+#
+#   on:
+#     pull_request: { types: [closed] }
+#     issue_comment: { types: [created] }
+#   permissions: { issues: write, contents: read, pull-requests: read }
+#   jobs:
+#     evidence:
+#       if: >-
+#         (github.event_name == 'pull_request' && github.event.pull_request.merged) ||
+#         (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+#          startsWith(github.event.comment.body, '## Ticket evidence'))
+#       uses: quadseven/infra-public/.github/workflows/ticket-evidence.yml@<sha>
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "Runner. Public repos: ubuntu-latest (default). Private repos: their ARC pool (GH-hosted is billable on private)."
+        required: false
+        type: string
+        default: ubuntu-latest
+      allowed-authors:
+        description: "Comma-separated logins (fleet App bots) whose evidence comments are applied, besides repository owners, members and collaborators."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  issues: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  apply:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    steps:
+      # job.workflow_sha is this reusable's own sha at the ref the caller
+      # pinned, so the engine matches the workflow that is running (see
+      # check.issue-close-completeness.yml for why github.workflow_sha is the
+      # caller's).
+      - name: "Checkout infra-public (self) for the engine"
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: quadseven/infra-public
+          ref: ${{ job.workflow_sha }}
+          path: _ticket-evidence-src
+          persist-credentials: false
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          ALLOWED_AUTHORS: ${{ inputs.allowed-authors }}
+        with:
+          script: |
+            const path = require("path");
+            const E = require(path.join(process.env.GITHUB_WORKSPACE, "_ticket-evidence-src",
+              ".github", "scripts", "ticket-evidence", "evidence.js"));
+            const { owner, repo } = context.repo;
+            const self = `${owner}/${repo}`.toLowerCase();
+            const p = context.payload;
+
+            // Work out the source: a merged pull request or an evidence comment.
+            let groups, kinds, source, postComment;
+            if (p.pull_request) {
+              const pr = p.pull_request;
+              if (!pr.merged) { core.info("pull request closed unmerged: nothing to do"); return; }
+              const body = pr.body || "";
+              kinds = new Map(E.parseLinks(body, `${owner}/${repo}`)
+                .map((l) => [`${l.repo.toLowerCase()}#${l.number}`, l.kind]));
+              groups = E.parseEvidence(body, `${owner}/${repo}`);
+              const sha = String(pr.merge_commit_sha || "").slice(0, 12);
+              source = `merged pull request #${pr.number} (${pr.html_url}), merge ${sha}`;
+              postComment = true;
+            } else if (p.comment && p.issue && !p.issue.pull_request) {
+              const c = p.comment;
+              if (!/^\s*##\s+ticket evidence\b/i.test(c.body || "")) { core.info("not an evidence comment"); return; }
+              const allowed = String(process.env.ALLOWED_AUTHORS || "").split(",")
+                .map((s) => s.trim().toLowerCase()).filter(Boolean);
+              const trusted = ["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association)
+                || allowed.includes(String(c.user && c.user.login || "").toLowerCase());
+              if (!trusted) { core.info(`comment author ${c.user && c.user.login} is not allowed: ignored`); return; }
+              // A comment applies to the ticket it sits on, nothing else.
+              groups = E.parseEvidence(c.body, `${owner}/${repo}`, p.issue.number)
+                .filter((g) => g.repo.toLowerCase() === self && g.number === p.issue.number);
+              kinds = new Map([[`${self}#${p.issue.number}`, "refs"]]);
+              source = `evidence comment ${c.html_url} by ${c.user && c.user.login}`;
+              postComment = false;
+            } else {
+              core.info(`event ${context.eventName} carries no evidence`);
+              return;
+            }
+
+            if (!groups.length) { core.info("no Ticket evidence section: nothing to tick"); return; }
+
+            for (const g of groups) {
+              const key = `${g.repo.toLowerCase()}#${g.number}`;
+              if (g.repo.toLowerCase() !== self) {
+                core.info(`${key}: another repository's ticket; this token cannot write it`);
+                continue;
+              }
+              const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: g.number });
+              if (issue.pull_request) { core.info(`${key} is a pull request: skipped`); continue; }
+              if (issue.state !== "open") { core.info(`${key} is already closed: skipped`); continue; }
+              // A ticket the section names but the body never links only ticks.
+              const kind = kinds.get(key) || "part-of";
+              const result = E.applyEvidence(issue.body || "", g.items);
+              if (result.ticked.length) {
+                await github.rest.issues.update({ owner, repo, issue_number: g.number, body: result.body });
+              }
+              const summary = issue.sub_issues_summary || {};
+              const decision = E.closeDecision({
+                kind,
+                body: result.body,
+                labels: (issue.labels || []).map((l) => l.name || ""),
+                openSubIssues: Math.max(0, (summary.total || 0) - (summary.completed || 0)),
+                state: issue.state,
+              });
+              // A comment source is its own record; it gets a reply only when
+              // something it quoted did not tick.
+              if (postComment || result.refused.length) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: g.number,
+                  body: E.evidenceComment({ source, result, decision }),
+                });
+              }
+              if (decision.close) {
+                await github.rest.issues.update({
+                  owner, repo, issue_number: g.number, state: "closed", state_reason: "completed",
+                });
+              }
+              core.info(`${key}: ticked ${result.ticked.length}, pending ${result.pending.length}, ` +
+                `refused ${result.refused.length}; ${decision.close ? "closed" : "open: " + decision.why}`);
+            }

@@ -36,6 +36,7 @@ names the test files under `.github/scripts/` that exercise its text.
 | [`deploy.pages.yml`](#deploypagesyml) | `canary.deploy-pages.yml` | - |
 | [`ship.python.yml`](#shippythonyml) | `canary.ship-python.yml` | - |
 | [`sync.public-repo-docs.yml`](#syncpublic-repo-docsyml) | - | `sync_docs_steps_test.py`, `workflow_hygiene_test.py` |
+| [`ticket-evidence.yml`](#ticket-evidenceyml) | - | `workflow.test.js` |
 
 ## _reusable.aggregate-gate.yml
 
@@ -456,3 +457,17 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/sync_docs
 | --- | --- | --- |
 | `DOCS_SYNC_APP_CLIENT_ID` | no | Client ID of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Optional: without it the job falls back to GITHUB_TOKEN with a warning. |
 | `DOCS_SYNC_APP_KEY` | no | PEM private key of that App. Required when DOCS_SYNC_APP_CLIENT_ID is set. |
+
+
+## ticket-evidence.yml
+
+_reusable - ticket evidence. Source: [`.github/workflows/ticket-evidence.yml`](../.github/workflows/ticket-evidence.yml).
+
+Run on PRs by: nothing in this repository. Tested by: `.github/scripts/ticket-evidence/workflow.test.js`.
+
+### Inputs
+
+| Name | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `runner` | string | no | `ubuntu-latest` | Runner. Public repos: ubuntu-latest (default). Private repos: their ARC pool (GH-hosted is billable on private). |
+| `allowed-authors` | string | no | ` ` | Comma-separated logins (fleet App bots) whose evidence comments are applied, besides repository owners, members and collaborators. |
