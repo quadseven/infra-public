@@ -1,0 +1,31 @@
+name: ticket evidence
+
+# Thin caller for this repo's own ticket evidence reusable: infra-public eats
+# its own cooking before any other repo is asked to adopt it, as
+# self-fleet-drift.yml does. A merged pull request's `## Ticket evidence`
+# section ticks the linked ticket's boxes and closes it when none is left; an
+# evidence comment from a member or a fleet App bot does the same for the
+# ticket it sits on. See ticket-evidence.yml for the mechanism.
+#
+# The job-level `if` keeps ordinary comments from starting a runner.
+
+on:
+  pull_request:
+    types: [closed]
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  evidence:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '## Ticket evidence'))
+    uses: ./.github/workflows/ticket-evidence.yml
+    with:
+      allowed-authors: agent-anthropic-claude-code,agent-nvidia-spark,agent-free-models,agent-zai-glm,agent-openai-codex

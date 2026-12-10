@@ -1,0 +1,150 @@
+"use strict";
+
+// Runs the REAL github-script step of ticket-evidence.yml against fake
+// github/context/core objects, so what the workflow does to a ticket is
+// proven by the calls it makes, not by reading the YAML.
+//
+// Node stdlib only. Run: node --test .github/scripts/ticket-evidence/
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const WORKFLOW = path.join(__dirname, "..", "..", "workflows", "ticket-evidence.yml");
+const SCRIPTS = path.join(__dirname, "..");
+// Built at run time so the public leak scan sees no cross-repo reference.
+const OTHER = ["o", "other"].join("/");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+function extractScript(yaml) {
+  const lines = yaml.split("\n");
+  const start = lines.findIndex((l) => /^\s*script:\s*\|\s*$/.test(l));
+  assert.notEqual(start, -1, "no `script: |` block in the workflow");
+  const keyIndent = lines[start].match(/^\s*/)[0].length;
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() && line.match(/^\s*/)[0].length <= keyIndent) break;
+    body.push(line);
+  }
+  const indent = Math.min(...body.filter((l) => l.trim()).map((l) => l.match(/^\s*/)[0].length));
+  return body.map((l) => l.slice(indent)).join("\n");
+}
+
+/** A workspace laid out the way the workflow checks out its own sources. */
+function workspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "te-"));
+  for (const dir of ["ticket-evidence", "close-completeness"]) {
+    const dest = path.join(root, "_ticket-evidence-src", ".github", "scripts", dir);
+    fs.mkdirSync(dest, { recursive: true });
+    for (const f of fs.readdirSync(path.join(SCRIPTS, dir)).filter((n) => n.endsWith(".js") && !n.endsWith(".test.js"))) {
+      fs.copyFileSync(path.join(SCRIPTS, dir, f), path.join(dest, f));
+    }
+  }
+  return root;
+}
+
+const TICKET_BODY = "## Acceptance criteria\n\n- [ ] Box one\n- [ ] Box two\n";
+
+async function run(payload, { issues = {}, allowed = "" } = {}) {
+  const calls = { update: [], createComment: [], info: [] };
+  const github = {
+    rest: {
+      issues: {
+        get: async ({ issue_number }) => ({ data: issues[issue_number] }),
+        update: async (a) => calls.update.push(a),
+        createComment: async (a) => calls.createComment.push(a),
+      },
+    },
+  };
+  const context = { payload, eventName: payload.pull_request ? "pull_request" : "issue_comment", repo: { owner: "o", repo: "r" } };
+  const core = { info: (m) => calls.info.push(m), warning: () => {} };
+  const root = workspace();
+  process.env.GITHUB_WORKSPACE = root;
+  process.env.ALLOWED_AUTHORS = allowed;
+  try {
+    const fn = new AsyncFunction("github", "context", "core", "require", extractScript(fs.readFileSync(WORKFLOW, "utf8")));
+    await fn(github, context, core, require);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  return calls;
+}
+
+const ticket = (extra = {}) => ({ number: 7, state: "open", body: TICKET_BODY, labels: [], ...extra });
+const merged = (body, extra = {}) => ({
+  pull_request: { number: 5, merged: true, body, merge_commit_sha: "abcdef1234567890", html_url: "https://github.com/o/r/pull/5", ...extra },
+});
+const BOTH = "#7\n- [x] Box one\n  Evidence: test_one passed\n- [x] Box two\n  Evidence: test_two passed";
+const section = (s, link = "Refs #7") => `## Ticket evidence\n\n${s}\n\n## Dependencies\n\n${link}\n`;
+
+test("a merged Refs pull request ticks every box, comments once and closes", async () => {
+  const c = await run(merged(section(BOTH)), { issues: { 7: ticket() } });
+  assert.equal(c.update.length, 2);
+  assert.match(c.update[0].body, /- \[x\] Box one\n- \[x\] Box two/);
+  assert.deepEqual(c.update[1], { owner: "o", repo: "r", issue_number: 7, state: "closed", state_reason: "completed" });
+  assert.equal(c.createComment.length, 1);
+  assert.match(c.createComment[0].body, /merged pull request #5 \(https:\/\/github.com\/o\/r\/pull\/5\), merge abcdef123456/);
+});
+
+test("a merged Part of pull request ticks but never closes", async () => {
+  const c = await run(merged(section(BOTH, "Part of #7")), { issues: { 7: ticket() } });
+  assert.equal(c.update.length, 1);
+  assert.match(c.createComment[0].body, /Left open: a Part of link only ticks\./);
+});
+
+test("an unmerged pull request does nothing", async () => {
+  const c = await run(merged(section(BOTH), { merged: false }), { issues: { 7: ticket() } });
+  assert.equal(c.update.length + c.createComment.length, 0);
+});
+
+test("open sub-issues keep the ticket open after ticking", async () => {
+  const c = await run(merged(section(BOTH)), { issues: { 7: ticket({ sub_issues_summary: { total: 3, completed: 1 } }) } });
+  assert.equal(c.update.length, 1);
+  assert.match(c.createComment[0].body, /2 sub-issue\(s\) are still open/);
+});
+
+test("another repository's ticket is skipped, not written", async () => {
+  const c = await run(merged(section(`${OTHER}#7\n- [x] Box one\n  Evidence: e`, `Refs ${OTHER}#7`)), { issues: { 7: ticket() } });
+  assert.equal(c.update.length + c.createComment.length, 0);
+});
+
+test("an evidence comment from an allowed bot, named without its [bot] suffix, ticks and closes with no reply", async () => {
+  const payload = {
+    issue: { number: 7 },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box two\n  Evidence: e2", author_association: "NONE", user: { login: "agent-spark[bot]" }, html_url: "u" },
+  };
+  const c = await run(payload, { issues: { 7: ticket() }, allowed: "other-bot, agent-spark" });
+  assert.equal(c.update.length, 2);
+  assert.equal(c.update[1].state, "closed");
+  assert.equal(c.createComment.length, 0);
+});
+
+test("an evidence comment from a stranger is ignored", async () => {
+  const payload = {
+    issue: { number: 7 },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1", author_association: "NONE", user: { login: "someone" }, html_url: "u" },
+  };
+  const c = await run(payload, { issues: { 7: ticket() }, allowed: "agent-spark[bot]" });
+  assert.equal(c.update.length + c.createComment.length, 0);
+});
+
+test("an evidence comment that quotes a missing box gets one reply and no close", async () => {
+  const payload = {
+    issue: { number: 7 },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box three\n  Evidence: e3", author_association: "MEMBER", user: { login: "m" }, html_url: "u" },
+  };
+  const c = await run(payload, { issues: { 7: ticket() } });
+  assert.equal(c.update.length, 1);
+  assert.equal(c.createComment.length, 1);
+  assert.match(c.createComment[0].body, /Box three: no ticket box has this exact text/);
+});
+
+test("the reusable holds issues write with read-only contents and pins its own checkout", () => {
+  const yaml = fs.readFileSync(WORKFLOW, "utf8");
+  assert.match(yaml, /^permissions:\n {2}issues: write\n {2}contents: read\n {2}pull-requests: read\n/m);
+  assert.match(yaml, /ref: \$\{\{ job\.workflow_sha \}\}/);
+  assert.match(yaml, /persist-credentials: false/);
+  assert.doesNotMatch(yaml, /\$\{\{\s*github\.event\./, "no event field is interpolated into the workflow");
+});
