@@ -110,12 +110,12 @@ test("another repository's ticket is skipped, not written", async () => {
   assert.equal(c.update.length + c.createComment.length, 0);
 });
 
-test("an evidence comment from an allowed bot ticks and closes with no reply", async () => {
+test("an evidence comment from an allowed bot, named without its [bot] suffix, ticks and closes with no reply", async () => {
   const payload = {
     issue: { number: 7 },
     comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box two\n  Evidence: e2", author_association: "NONE", user: { login: "agent-spark[bot]" }, html_url: "u" },
   };
-  const c = await run(payload, { issues: { 7: ticket() }, allowed: "agent-spark[bot]" });
+  const c = await run(payload, { issues: { 7: ticket() }, allowed: "other-bot, agent-spark" });
   assert.equal(c.update.length, 2);
   assert.equal(c.update[1].state, "closed");
   assert.equal(c.createComment.length, 0);

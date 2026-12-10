@@ -92,10 +92,12 @@ jobs:
             } else if (p.comment && p.issue && !p.issue.pull_request) {
               const c = p.comment;
               if (!/^\s*##\s+ticket evidence\b/i.test(c.body || "")) { core.info("not an evidence comment"); return; }
-              const allowed = String(process.env.ALLOWED_AUTHORS || "").split(",")
-                .map((s) => s.trim().toLowerCase()).filter(Boolean);
+              // An App bot's login carries `[bot]` in the payload; the input
+              // may name it with or without the suffix.
+              const bare = (s) => String(s || "").trim().toLowerCase().replace(/\[bot\]$/, "");
+              const allowed = String(process.env.ALLOWED_AUTHORS || "").split(",").map(bare).filter(Boolean);
               const trusted = ["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association)
-                || allowed.includes(String(c.user && c.user.login || "").toLowerCase());
+                || allowed.includes(bare(c.user && c.user.login));
               if (!trusted) { core.info(`comment author ${c.user && c.user.login} is not allowed: ignored`); return; }
               // A comment applies to the ticket it sits on, nothing else.
               groups = E.parseEvidence(c.body, `${owner}/${repo}`, p.issue.number)

@@ -36,7 +36,7 @@ names the test files under `.github/scripts/` that exercise its text.
 | [`deploy.pages.yml`](#deploypagesyml) | `canary.deploy-pages.yml` | - |
 | [`ship.python.yml`](#shippythonyml) | `canary.ship-python.yml` | - |
 | [`sync.public-repo-docs.yml`](#syncpublic-repo-docsyml) | - | `sync_docs_steps_test.py`, `workflow_hygiene_test.py` |
-| [`ticket-evidence.yml`](#ticket-evidenceyml) | - | `workflow.test.js` |
+| [`ticket-evidence.yml`](#ticket-evidenceyml) | `self-ticket-evidence.yml` | `workflow.test.js` |
 
 ## _reusable.aggregate-gate.yml
 
@@ -463,7 +463,7 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/sync_docs
 
 _reusable - ticket evidence. Source: [`.github/workflows/ticket-evidence.yml`](../.github/workflows/ticket-evidence.yml).
 
-Run on PRs by: nothing in this repository. Tested by: `.github/scripts/ticket-evidence/workflow.test.js`.
+Run on PRs by: `self-ticket-evidence.yml`. Tested by: `.github/scripts/ticket-evidence/workflow.test.js`.
 
 ### Inputs
 
