@@ -13,21 +13,53 @@ name: _reusable · ticket evidence
 # a ticket open. The close-completeness guard stays as the backstop: a close
 # made here is one its parser lets stand.
 #
-# The engine lives in .github/scripts/ticket-evidence/evidence.js (pure,
-# node --test). This step is the GitHub I/O around it.
+# Live boxes are run, not waited on. An unticked quote with a `Proof:` line
+# whose first code span is a command (`Proof: \`curl -fsS ...\``) is recorded
+# in the workflow's own evidence comment and the ticket gets `awaiting-proof`.
+# After a successful deploy (workflow_run), on a schedule, or by hand, the
+# collect, prove and settle jobs run each recorded command once with a
+# workflow token at read scopes, handed to gh proofs only, and no repository secret: exit 0 ticks the box with the end of the
+# output quoted and closes the ticket when it was the last box; a failure
+# comments the output once and leaves the ticket open. Commands are read only
+# from the workflow identity's comments, never from the editable ticket body.
 #
-# Caller (one file per repository):
+# Trust: an evidence comment counts only from a repository owner, member or
+# collaborator, or from a Bot account whose login is exactly one of
+# `allowed-authors` plus `[bot]`; a person who takes an App's bare name is not
+# that App. A `Proof:` line is recorded only from such an author (a merged
+# pull request's author included), and only in a read-only shape: gh api (GET,
+# no body), gh issue, pr, run or release view and list, curl with read-only
+# flags and one URL, or dig, nslookup and host. Proofs run as argv with no
+# shell. The record sits on the line right after the marker, every quoted or
+# output string in a comment has `<!--` and `-->` defanged, and only Bot
+# comments by the workflow identity are read, so quoted text cannot forge one.
+#
+# Filing: a new or edited ticket whose open box names no proof (an Evidence
+# or Proof line, a test name or a command) gets one note, edited in place,
+# and the needs-proof label; both clear once every box names one.
+#
+# The engine lives in .github/scripts/ticket-evidence/evidence.js (pure,
+# node --test), the proof runner in prove.js,
+# the filing rule in filing.js. The steps are the GitHub I/O.
+#
+# Caller (one file per repository; drop workflow_run where nothing deploys):
 #
 #   on:
 #     pull_request: { types: [closed] }
 #     issue_comment: { types: [created] }
+#     issues: { types: [opened, edited] }
+#     workflow_run: { workflows: ["<deploy workflow name>"], types: [completed] }
+#     schedule: [{ cron: "17 */6 * * *" }]
+#     workflow_dispatch:
 #   permissions: { issues: write, contents: read, pull-requests: read }
 #   jobs:
 #     evidence:
 #       if: >-
 #         (github.event_name == 'pull_request' && github.event.pull_request.merged) ||
 #         (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
-#          startsWith(github.event.comment.body, '## Ticket evidence'))
+#          startsWith(github.event.comment.body, '## Ticket evidence')) ||
+#         github.event_name == 'workflow_run' || github.event_name == 'schedule' ||
+#         github.event_name == 'workflow_dispatch' || github.event_name == 'issues'
 #       uses: quadseven/infra-public/.github/workflows/ticket-evidence.yml@<sha>
 
 on:
@@ -51,6 +83,7 @@ permissions:
 
 jobs:
   apply:
+    if: github.event_name == 'pull_request' || github.event_name == 'issue_comment'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 5
     steps:
@@ -78,7 +111,7 @@ jobs:
             const p = context.payload;
 
             // Work out the source: a merged pull request or an evidence comment.
-            let groups, kinds, source, postComment;
+            let groups, kinds, source, postComment, allowProofs = false;
             if (p.pull_request) {
               const pr = p.pull_request;
               if (!pr.merged) { core.info("pull request closed unmerged: nothing to do"); return; }
@@ -86,19 +119,21 @@ jobs:
               kinds = new Map(E.parseLinks(body, `${owner}/${repo}`)
                 .map((l) => [`${l.repo.toLowerCase()}#${l.number}`, l.kind]));
               groups = E.parseEvidence(body, `${owner}/${repo}`);
+              // Boxes tick on a merged body, but a Proof line becomes a
+              // command to run, so it is recorded only from a trusted author.
+              allowProofs = E.isTrustedAuthor(pr.user, pr.author_association, process.env.ALLOWED_AUTHORS);
               const sha = String(pr.merge_commit_sha || "").slice(0, 12);
               source = `merged pull request #${pr.number} (${pr.html_url}), merge ${sha}`;
               postComment = true;
             } else if (p.comment && p.issue && !p.issue.pull_request) {
               const c = p.comment;
               if (!/^\s*##\s+ticket evidence\b/i.test(c.body || "")) { core.info("not an evidence comment"); return; }
-              // An App bot's login carries `[bot]` in the payload; the input
-              // may name it with or without the suffix.
-              const bare = (s) => String(s || "").trim().toLowerCase().replace(/\[bot\]$/, "");
-              const allowed = String(process.env.ALLOWED_AUTHORS || "").split(",").map(bare).filter(Boolean);
-              const trusted = ["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association)
-                || allowed.includes(bare(c.user && c.user.login));
-              if (!trusted) { core.info(`comment author ${c.user && c.user.login} is not allowed: ignored`); return; }
+              // An allowed App matches only a Bot account with the exact
+              // `<name>[bot]` login, never a person who took the bare name.
+              if (!E.isTrustedAuthor(c.user, c.author_association, process.env.ALLOWED_AUTHORS)) {
+                core.info(`comment author ${c.user && c.user.login} is not allowed: ignored`); return;
+              }
+              allowProofs = true;
               // A comment applies to the ticket it sits on, nothing else.
               groups = E.parseEvidence(c.body, `${owner}/${repo}`, p.issue.number)
                 .filter((g) => g.repo.toLowerCase() === self && g.number === p.issue.number);
@@ -123,7 +158,7 @@ jobs:
               if (issue.state !== "open") { core.info(`${key} is already closed: skipped`); continue; }
               // A ticket the section names but the body never links only ticks.
               const kind = kinds.get(key) || "part-of";
-              const result = E.applyEvidence(issue.body || "", g.items);
+              const result = E.applyEvidence(issue.body || "", g.items, { allowProofs });
               if (result.ticked.length) {
                 await github.rest.issues.update({ owner, repo, issue_number: g.number, body: result.body });
               }
@@ -136,12 +171,16 @@ jobs:
                 state: issue.state,
               });
               // A comment source is its own record; it gets a reply only when
-              // something it quoted did not tick.
-              if (postComment || result.refused.length) {
+              // something it quoted did not tick, or when it left a proof to
+              // run, which only a workflow-identity comment may record.
+              if (postComment || result.refused.length || result.pending.length) {
                 await github.rest.issues.createComment({
                   owner, repo, issue_number: g.number,
-                  body: E.evidenceComment({ source, result, decision }),
+                  body: E.evidenceComment({ source, result, decision, kind }),
                 });
+              }
+              if (result.pending.length && !(issue.labels || []).some((l) => l.name === E.PROOF_LABEL)) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number: g.number, labels: [E.PROOF_LABEL] });
               }
               if (decision.close) {
                 await github.rest.issues.update({
@@ -151,3 +190,224 @@ jobs:
               core.info(`${key}: ticked ${result.ticked.length}, pending ${result.pending.length}, ` +
                 `refused ${result.refused.length}; ${decision.close ? "closed" : "open: " + decision.why}`);
             }
+
+  # --- proof runs: after a deploy (workflow_run), on a schedule, or by hand --
+  #
+  # collect reads the recorded proofs, prove runs them with the workflow token at read scopes
+  # (gh proofs only) and no repository secret, settle ticks the passing boxes and comments the failures.
+  # Commands come only from the workflow identity's own evidence comments.
+
+  collect:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      contents: read
+    outputs:
+      proofs: ${{ steps.due.outputs.proofs }}
+    steps:
+      - name: "Checkout infra-public (self) for the engine"
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: quadseven/infra-public
+          ref: ${{ job.workflow_sha }}
+          path: _ticket-evidence-src
+          persist-credentials: false
+      - id: due
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const path = require("path");
+            const E = require(path.join(process.env.GITHUB_WORKSPACE, "_ticket-evidence-src",
+              ".github", "scripts", "ticket-evidence", "evidence.js"));
+            const { owner, repo } = context.repo;
+            const MAX_TICKETS = 30, MAX_PROOFS = 20;
+            const issues = (await github.rest.issues.listForRepo({
+              owner, repo, state: "open", labels: E.PROOF_LABEL, per_page: MAX_TICKETS,
+              sort: "updated", direction: "asc",
+            })).data.filter((i) => !i.pull_request);
+            const due = [];
+            for (const issue of issues) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: issue.number, per_page: 100,
+              });
+              const { proofs } = E.readPending(comments, E.WORKFLOW_LOGIN);
+              for (const p of E.dueProofs(issue.body || "", proofs)) {
+                if (due.length < MAX_PROOFS) due.push({ issue: issue.number, text: p.text, command: p.command });
+              }
+            }
+            core.info(`${due.length} proof(s) due across ${issues.length} ticket(s)`);
+            core.setOutput("proofs", JSON.stringify(due));
+
+  prove:
+    needs: collect
+    if: needs.collect.outputs.proofs != '' && needs.collect.outputs.proofs != '[]'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 25
+    # A proof is a probe. The job holds only the workflow token, scoped to
+    # issues and contents read, and no repository secret; prove.js hands the
+    # token to gh proofs alone and scrubs its value from every output.
+    permissions:
+      issues: read
+      contents: read
+    outputs:
+      results: ${{ steps.run.outputs.results }}
+    steps:
+      - name: "Checkout infra-public (self) for the runner script"
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: quadseven/infra-public
+          ref: ${{ job.workflow_sha }}
+          path: _ticket-evidence-src
+          persist-credentials: false
+      - id: run
+        name: "Run each due proof"
+        env:
+          PROOFS: ${{ needs.collect.outputs.proofs }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node _ticket-evidence-src/.github/scripts/ticket-evidence/prove.js
+
+  settle:
+    needs: prove
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: "Checkout infra-public (self) for the engine"
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: quadseven/infra-public
+          ref: ${{ job.workflow_sha }}
+          path: _ticket-evidence-src
+          persist-credentials: false
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          RESULTS: ${{ needs.prove.outputs.results }}
+        with:
+          script: |
+            const path = require("path");
+            const E = require(path.join(process.env.GITHUB_WORKSPACE, "_ticket-evidence-src",
+              ".github", "scripts", "ticket-evidence", "evidence.js"));
+            const { owner, repo } = context.repo;
+            const results = JSON.parse(process.env.RESULTS || "[]");
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const source = context.eventName === "workflow_run"
+              ? `the proof run after deploy ${context.payload.workflow_run.html_url} (${run})`
+              : `the scheduled proof run ${run}`;
+            const byIssue = new Map();
+            for (const r of results) {
+              if (!byIssue.has(r.issue)) byIssue.set(r.issue, []);
+              byIssue.get(r.issue).push(r);
+            }
+            for (const [number, rs] of byIssue) {
+              const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: number });
+              if (issue.state !== "open") continue;
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: number, per_page: 100,
+              });
+              const { kind, proofs } = E.readPending(comments, E.WORKFLOW_LOGIN);
+              const passed = rs.filter((r) => r.exit === 0);
+              const failed = rs.filter((r) => r.exit !== 0);
+              const result = E.applyEvidence(issue.body || "", passed.map((r) => ({
+                text: r.text, ticked: true, evidence: E.proofEvidence(r.command, r.output), proof: "",
+              })));
+              if (result.ticked.length) {
+                await github.rest.issues.update({ owner, repo, issue_number: number, body: result.body });
+              }
+              const summary = issue.sub_issues_summary || {};
+              const decision = E.closeDecision({
+                kind, body: result.body, state: issue.state,
+                labels: (issue.labels || []).map((l) => l.name || ""),
+                openSubIssues: Math.max(0, (summary.total || 0) - (summary.completed || 0)),
+              });
+              if (result.ticked.length) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: number,
+                  body: E.evidenceComment({ source, result: { ...result, pending: [] }, decision, kind }),
+                });
+              }
+              if (failed.length) {
+                const body = E.failureComment(failed, source);
+                if (!E.sameFailure(comments, E.WORKFLOW_LOGIN, body)) {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+                }
+              }
+              if (!E.dueProofs(result.body, proofs).length) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name: E.PROOF_LABEL })
+                  .catch(() => core.info(`#${number}: ${E.PROOF_LABEL} already gone`));
+              }
+              if (decision.close) {
+                await github.rest.issues.update({
+                  owner, repo, issue_number: number, state: "closed", state_reason: "completed",
+                });
+              }
+              core.info(`#${number}: ${passed.length} passed, ${failed.length} failed; ` +
+                `${decision.close ? "closed" : "open: " + decision.why}`);
+            }
+
+  # --- filing: every open box of a ticket names its proof ---------------------
+  #
+  # On an issue opened or edited, a box that names no proof (an Evidence or
+  # Proof line, a test name or a command) gets one note, edited in place, and
+  # the needs-proof label; both clear once every box names one. Epics and
+  # goals are skipped: their boxes list children.
+
+  filing:
+    if: github.event_name == 'issues'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: "Checkout infra-public (self) for the engine"
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: quadseven/infra-public
+          ref: ${{ job.workflow_sha }}
+          path: _ticket-evidence-src
+          persist-credentials: false
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const path = require("path");
+            const dir = path.join(process.env.GITHUB_WORKSPACE, "_ticket-evidence-src", ".github", "scripts", "ticket-evidence");
+            const E = require(path.join(dir, "evidence.js"));
+            const F = require(path.join(dir, "filing.js"));
+            const { owner, repo } = context.repo;
+            const issue = context.payload.issue;
+            if (!issue || issue.pull_request || issue.state !== "open") { core.info("not an open issue"); return; }
+            if (F.isEpic(issue)) { core.info(`#${issue.number} is an epic or goal: skipped`); return; }
+            const unproven = F.unprovenBoxes(issue.body || "", E.ticketBoxes);
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: issue.number, per_page: 100,
+            });
+            const note = comments.find((c) => c.user && c.user.login === E.WORKFLOW_LOGIN
+              && (c.body || "").startsWith(F.NOTE_MARKER));
+            const labelled = (issue.labels || []).some((l) => l.name === F.LABEL);
+            if (unproven.length) {
+              const body = F.filingNote(unproven);
+              if (!note) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body });
+              } else if (note.body !== body) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: note.id, body });
+              }
+              if (!labelled) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: [F.LABEL] });
+              }
+              core.warning(`#${issue.number}: ${unproven.length} box(es) name no proof`);
+              return;
+            }
+            if (note && note.body !== F.filingResolved()) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: note.id, body: F.filingResolved() });
+            }
+            if (labelled) {
+              await github.rest.issues.removeLabel({ owner, repo, issue_number: issue.number, name: F.LABEL });
+            }
+            core.info(`#${issue.number}: every open box names its proof`);

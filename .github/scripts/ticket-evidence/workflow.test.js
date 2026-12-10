@@ -48,13 +48,14 @@ function workspace() {
 const TICKET_BODY = "## Acceptance criteria\n\n- [ ] Box one\n- [ ] Box two\n";
 
 async function run(payload, { issues = {}, allowed = "" } = {}) {
-  const calls = { update: [], createComment: [], info: [] };
+  const calls = { update: [], createComment: [], addLabels: [], info: [] };
   const github = {
     rest: {
       issues: {
         get: async ({ issue_number }) => ({ data: issues[issue_number] }),
         update: async (a) => calls.update.push(a),
         createComment: async (a) => calls.createComment.push(a),
+        addLabels: async (a) => calls.addLabels.push(a),
       },
     },
   };
@@ -113,7 +114,7 @@ test("another repository's ticket is skipped, not written", async () => {
 test("an evidence comment from an allowed bot, named without its [bot] suffix, ticks and closes with no reply", async () => {
   const payload = {
     issue: { number: 7 },
-    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box two\n  Evidence: e2", author_association: "NONE", user: { login: "agent-spark[bot]" }, html_url: "u" },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box two\n  Evidence: e2", author_association: "NONE", user: { login: "agent-spark[bot]", type: "Bot" }, html_url: "u" },
   };
   const c = await run(payload, { issues: { 7: ticket() }, allowed: "other-bot, agent-spark" });
   assert.equal(c.update.length, 2);
@@ -124,7 +125,7 @@ test("an evidence comment from an allowed bot, named without its [bot] suffix, t
 test("an evidence comment from a stranger is ignored", async () => {
   const payload = {
     issue: { number: 7 },
-    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1", author_association: "NONE", user: { login: "someone" }, html_url: "u" },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1", author_association: "NONE", user: { login: "someone", type: "User" }, html_url: "u" },
   };
   const c = await run(payload, { issues: { 7: ticket() }, allowed: "agent-spark[bot]" });
   assert.equal(c.update.length + c.createComment.length, 0);
@@ -133,7 +134,7 @@ test("an evidence comment from a stranger is ignored", async () => {
 test("an evidence comment that quotes a missing box gets one reply and no close", async () => {
   const payload = {
     issue: { number: 7 },
-    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box three\n  Evidence: e3", author_association: "MEMBER", user: { login: "m" }, html_url: "u" },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1\n- [x] Box three\n  Evidence: e3", author_association: "MEMBER", user: { login: "m", type: "User" }, html_url: "u" },
   };
   const c = await run(payload, { issues: { 7: ticket() } });
   assert.equal(c.update.length, 1);
@@ -147,4 +148,32 @@ test("the reusable holds issues write with read-only contents and pins its own c
   assert.match(yaml, /ref: \$\{\{ job\.workflow_sha \}\}/);
   assert.match(yaml, /persist-credentials: false/);
   assert.doesNotMatch(yaml, /\$\{\{\s*github\.event\./, "no event field is interpolated into the workflow");
+});
+
+test("a person who took an allowed App's bare name cannot drive the workflow", async () => {
+  const payload = {
+    issue: { number: 7 },
+    comment: { body: "## Ticket evidence\n\n- [x] Box one\n  Evidence: e1", author_association: "NONE", user: { login: "agent-spark", type: "User" }, html_url: "u" },
+  };
+  const c = await run(payload, { issues: { 7: ticket() }, allowed: "agent-spark" });
+  assert.equal(c.update.length + c.createComment.length, 0);
+});
+
+test("a merged pull request from an outside author ticks but records no proof", async () => {
+  const body = section("#7\n- [x] Box one\n  Evidence: e1\n- [ ] Box two\n  Proof: `dig +short example.com`");
+  const c = await run(merged(body, { user: { login: "outsider", type: "User" }, author_association: "NONE" }), { issues: { 7: ticket() } });
+  assert.equal(c.update.length, 1);
+  assert.doesNotMatch(c.createComment[0].body, /ticket-evidence:pending/);
+  assert.match(c.createComment[0].body, /recorded only from a trusted author/);
+});
+
+test("a merged pull request from a member records its proof right after the marker", async () => {
+  const E = require("./evidence.js");
+  const body = section("#7\n- [x] Box one\n  Evidence: e1\n- [ ] Box two\n  Proof: `dig +short example.com`");
+  const c = await run(merged(body, { user: { login: "m", type: "User" }, author_association: "MEMBER" }), { issues: { 7: ticket() } });
+  const posted = c.createComment[0].body;
+  assert.match(posted, /^<!-- ticket-evidence v1 -->\n<!-- ticket-evidence:pending [A-Za-z0-9+\/=]+ -->\n/);
+  const { proofs } = E.readPending([{ user: { login: E.WORKFLOW_LOGIN, type: "Bot" }, body: posted }], E.WORKFLOW_LOGIN);
+  assert.deepEqual(proofs.map((p) => p.text), ["Box two"]);
+  assert.deepEqual(c.addLabels[0].labels, [E.PROOF_LABEL]);
 });

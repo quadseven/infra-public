@@ -187,12 +187,15 @@ function ticketBoxes(lines) {
  *
  * @param {string} body the ticket body
  * @param {Array<{text: string, ticked: boolean, evidence: string, proof: string}>} items
+ * @param {{allowProofs?: boolean}} [opts] allowProofs: record `Proof:` lines as
+ *   pending. Only a source whose author is trusted may set it; a proof from any
+ *   other source is refused, never recorded.
  * @returns {{body: string, ticked: Array, already: Array, pending: Array, refused: Array}}
  *   ticked: boxes this evidence ticked; already: quoted boxes that were ticked
  *   before; pending: unticked boxes with a Proof command; refused: quotes that
  *   tick nothing, with the reason.
  */
-function applyEvidence(body, items) {
+function applyEvidence(body, items, { allowProofs = false } = {}) {
   const lines = String(body || "").split("\n");
   const boxes = ticketBoxes(lines);
   const out = { ticked: [], already: [], pending: [], refused: [] };
@@ -218,6 +221,16 @@ function applyEvidence(body, items) {
       continue;
     }
     if (it.proof.trim() && !box.checked) {
+      if (!allowProofs) {
+        out.refused.push({ text: it.text, why: "a Proof line is recorded only from a trusted author" });
+        continue;
+      }
+      const command = proofCommand(it.proof);
+      const shape = command ? commandShape(command) : { ok: true };
+      if (!shape.ok) {
+        out.refused.push({ text: it.text, why: `the Proof command is not a read-only shape: ${shape.why}` });
+        continue;
+      }
       out.pending.push({ text: box.first, proof: it.proof });
       continue;
     }
@@ -245,8 +258,17 @@ function closeDecision({ kind, body, labels = [], openSubIssues = 0, state = "op
   return { close: true, why: "every box is ticked with evidence" };
 }
 
+/**
+ * Text safe to place in a comment the workflow writes: `<!--` and `-->` are
+ * defanged, so no quoted box, evidence, source or output can open or close an
+ * HTML comment and pose as a machine record.
+ */
+function inert(text) {
+  return String(text == null ? "" : text).replace(/<!--/g, "<\u200b!--").replace(/--(!?)>/g, "-\u200b-$1>");
+}
+
 function clip(text) {
-  const t = String(text || "").replace(/\s+/g, " ").trim();
+  const t = inert(text).replace(/\s+/g, " ").trim();
   return t.length > EVIDENCE_WIDTH ? t.slice(0, EVIDENCE_WIDTH - 3) + "..." : t;
 }
 
@@ -257,28 +279,273 @@ function clip(text) {
  *   source: one line naming where the evidence came from, with links.
  * @returns {string}
  */
-function evidenceComment({ source, result, decision }) {
-  const parts = [MARKER, `Ticket evidence from ${source}.`];
+function evidenceComment({ source, result, decision, kind = "refs" }) {
+  // The pending record, when there is one, sits on the line right after the
+  // marker, before any interpolated text: readPending reads it only there.
+  const block = pendingBlock(result.pending, kind);
+  const parts = [block ? `${MARKER}\n${block}` : MARKER, `Ticket evidence from ${inert(source)}.`];
   if (result.ticked.length) {
-    parts.push("Ticked:\n\n" + result.ticked.map((t) => `- [x] ${t.text}\n  Evidence: ${clip(t.evidence)}`).join("\n"));
+    parts.push("Ticked:\n\n" + result.ticked.map((t) => `- [x] ${inert(t.text)}\n  Evidence: ${clip(t.evidence)}`).join("\n"));
   }
   if (result.pending.length) {
-    parts.push("Waiting on a proof run:\n\n" + result.pending.map((p) => `- [ ] ${p.text}\n  Proof: ${clip(p.proof)}`).join("\n"));
+    parts.push("Waiting on a proof run:\n\n" + result.pending.map((p) => `- [ ] ${inert(p.text)}\n  Proof: ${clip(p.proof)}`).join("\n"));
   }
   if (result.refused.length) {
-    parts.push("Not ticked:\n\n" + result.refused.map((r) => `- ${clip(r.text)}: ${r.why}`).join("\n"));
+    parts.push("Not ticked:\n\n" + result.refused.map((r) => `- ${clip(r.text)}: ${inert(r.why)}`).join("\n"));
   }
-  parts.push(decision.close ? "Closed as completed: every box is ticked with evidence." : `Left open: ${decision.why}.`);
+  parts.push(decision.close ? "Closed as completed: every box is ticked with evidence." : `Left open: ${inert(decision.why)}.`);
   return parts.join("\n\n");
+}
+
+// --- trusted authors -------------------------------------------------------
+
+/**
+ * Whether a comment or pull request author may drive this workflow: a
+ * repository owner, member or collaborator, or a fleet App the caller names.
+ * An App entry matches only a Bot account whose login is exactly the entry
+ * with its `[bot]` suffix: a person who registers the bare App name is not it.
+ *
+ * @param {{login?: string, type?: string}} user
+ * @param {string} association author_association from the payload
+ * @param {string} allowedCsv the caller's allowed-authors input
+ */
+function isTrustedAuthor(user, association, allowedCsv) {
+  if (["OWNER", "MEMBER", "COLLABORATOR"].includes(String(association || ""))) return true;
+  if (!user || user.type !== "Bot") return false;
+  const login = String(user.login || "").toLowerCase();
+  return String(allowedCsv || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+    .map((s) => (s.endsWith("[bot]") ? s : `${s}[bot]`))
+    .includes(login);
+}
+
+// --- pending proofs --------------------------------------------------------
+//
+// An unticked quote with a `Proof:` command is a live box to run after a
+// deploy. The workflow records it in its own evidence comment, in a block
+// only the workflow identity writes, and the proof runner reads commands back
+// only from there: never from the ticket body, which anyone who can edit the
+// ticket could change.
+
+// Anchored: the marker, then the record on the very next line, nothing first.
+const PENDING_RE = /^<!-- ticket-evidence v1 -->\n<!-- ticket-evidence:pending ([A-Za-z0-9+/=]+) -->\n/;
+const FAILED_MARKER = "<!-- ticket-evidence:proof-failed";
+const OUTPUT_WIDTH = 1500;
+// The label on a ticket with a recorded proof still to run.
+const PROOF_LABEL = "awaiting-proof";
+// The identity the workflow token writes as; only its records are read back.
+const WORKFLOW_LOGIN = "github-actions[bot]";
+
+/** The machine block for an evidence comment that leaves proofs pending. */
+function pendingBlock(pending, kind) {
+  const list = (pending || []).map((p) => ({ text: p.text, proof: p.proof }));
+  if (!list.length) return "";
+  const data = Buffer.from(JSON.stringify({ kind, proofs: list }), "utf8").toString("base64");
+  return `<!-- ticket-evidence:pending ${data} -->`;
+}
+
+/**
+ * The pending proofs of a ticket, read only from comments the workflow
+ * identity wrote with the evidence marker first. A later record for the same
+ * box replaces an earlier one. Kind is "part-of" when any record came from a
+ * `Part of` link, so a proof run never closes a slice's parent.
+ *
+ * @param {Array<{user?: {login?: string}, body?: string}>} comments oldest first
+ * @param {string} login the workflow identity, e.g. github-actions[bot]
+ * @returns {{kind: string, proofs: Array<{text: string, proof: string}>}}
+ */
+function readPending(comments, login) {
+  const byBox = new Map();
+  let kind = "refs";
+  for (const c of comments || []) {
+    if (!c || !c.user || c.user.login !== login || c.user.type !== "Bot") continue;
+    const m = PENDING_RE.exec(c.body || "");
+    if (!m) continue;
+    let data;
+    try {
+      data = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+    } catch {
+      continue;
+    }
+    if (data.kind === "part-of") kind = "part-of";
+    for (const p of data.proofs || []) {
+      if (p && typeof p.text === "string" && typeof p.proof === "string") byBox.set(norm(p.text), { text: p.text, proof: p.proof });
+    }
+  }
+  return { kind, proofs: [...byBox.values()] };
+}
+
+/**
+ * The runnable command of a `Proof:` field: the text of its first code span.
+ * Prose (`Proof: read the realm ledger`) and `Proof: decree <id>` are not
+ * runnable here and return "".
+ */
+function proofCommand(proof) {
+  const m = /`([^`\n]+)`/.exec(String(proof || ""));
+  return m ? m[1].trim() : "";
+}
+
+/** The pending proofs still worth running: runnable, and their box still unticked. */
+function dueProofs(body, proofs) {
+  const open = new Set();
+  for (const line of String(body || "").split("\n")) {
+    const box = /^\s*[-*]\s+\[ \]\s+(.*)$/.exec(line);
+    if (box) open.add(norm(box[1]));
+  }
+  return (proofs || [])
+    .map((p) => ({ ...p, command: proofCommand(p.proof) }))
+    .filter((p) => p.command && open.has(norm(p.text)) && commandShape(p.command).ok);
+}
+
+// --- read-only command shapes ----------------------------------------------
+//
+// A proof runs without a shell: the command is split into words, and only a
+// short list of read-only programs and forms is accepted. Shell syntax
+// (pipes, redirects, substitution, chaining, globs) is refused outright.
+
+const SHELL_CHARS = /[;&|<>$`(){}\\!*?[\]~\n\r#]/;
+const GH_FORMS = [
+  ["api"], ["issue", "view"], ["issue", "list"], ["pr", "view"], ["pr", "list"], ["pr", "checks"],
+  ["run", "list"], ["run", "view"], ["release", "view"], ["release", "list"],
+];
+// gh api flags that send a body or change the method away from GET.
+const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
+const CURL_SHORT = new Set(["f", "s", "S", "L", "I"]);
+const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--location", "--head", "--compressed"]);
+const CURL_TIMED = new Set(["-m", "--max-time", "--connect-timeout"]);
+const DNS_PROGRAMS = new Set(["dig", "nslookup", "host"]);
+
+/** Split a command into words: plain words and '...' or "..." quoted runs. */
+function splitWords(command) {
+  const words = [];
+  const re = /\s*(?:'([^']*)'|"([^"]*)"|([^\s'"]+))/gy;
+  let word = null;
+  let m;
+  let last = 0;
+  const text = String(command || "").trim();
+  while (last < text.length && (m = re.exec(text))) {
+    const gap = /^\s/.test(m[0]);
+    if (gap && word !== null) { words.push(word); word = null; }
+    word = (word || "") + (m[1] ?? m[2] ?? m[3]);
+    last = re.lastIndex;
+  }
+  if (last < text.length) return null;
+  if (word !== null) words.push(word);
+  return words;
+}
+
+/**
+ * Whether a proof command has a read-only shape, and its argv when it does.
+ *
+ * @param {string} command
+ * @returns {{ok: boolean, argv?: string[], why?: string}}
+ */
+function commandShape(command) {
+  const text = String(command || "");
+  if (SHELL_CHARS.test(text.replace(/'[^']*'|"[^"]*"/g, ""))) return { ok: false, why: "shell syntax is not run" };
+  if (/[`$\n\r]/.test(text)) return { ok: false, why: "shell syntax is not run" };
+  const argv = splitWords(text);
+  if (!argv || !argv.length) return { ok: false, why: "unbalanced quotes" };
+  const [prog, ...args] = argv;
+  if (prog === "gh") {
+    const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
+    if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
+    if (form[0] === "api") {
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        const flag = a.split("=")[0];
+        if (GH_API_WRITE.has(flag) || /^-[fF]./.test(a)) return { ok: false, why: "gh api with a request body" };
+        if (flag === "-X" || flag === "--method") {
+          const value = a.includes("=") ? a.split("=")[1] : args[i + 1];
+          if (String(value).toUpperCase() !== "GET") return { ok: false, why: "gh api with a method other than GET" };
+        } else if (/^-X./.test(a) && a.slice(2).toUpperCase() !== "GET") {
+          return { ok: false, why: "gh api with a method other than GET" };
+        }
+        if (args[1] === "graphql") return { ok: false, why: "gh api graphql" };
+      }
+    }
+    return { ok: true, argv };
+  }
+  if (prog === "curl") {
+    let url = 0;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (CURL_TIMED.has(a)) {
+        if (!/^\d+(\.\d+)?$/.test(args[i + 1] || "")) return { ok: false, why: `curl ${a} needs a number` };
+        i++;
+      } else if (CURL_LONG.has(a)) {
+        continue;
+      } else if (/^-[A-Za-z]+$/.test(a)) {
+        if (![...a.slice(1)].every((ch) => CURL_SHORT.has(ch))) return { ok: false, why: `curl flag ${a} is not read-only` };
+      } else if (/^https?:\/\/[^\s]+$/.test(a)) {
+        url++;
+      } else {
+        return { ok: false, why: `curl argument ${a} is not allowed` };
+      }
+    }
+    if (url !== 1) return { ok: false, why: "curl takes exactly one http(s) URL" };
+    return { ok: true, argv };
+  }
+  if (DNS_PROGRAMS.has(prog)) {
+    if (args.some((a) => a.startsWith("-f") || a === "-k")) return { ok: false, why: `${prog} may not read files` };
+    return { ok: true, argv };
+  }
+  return { ok: false, why: `${prog} is not a read-only proof program (gh, curl, dig, nslookup, host)` };
+}
+
+function tail(text) {
+  const t = String(text || "").trim();
+  return t.length > OUTPUT_WIDTH ? "..." + t.slice(-(OUTPUT_WIDTH - 3)) : t;
+}
+
+/** Evidence text for a proof that passed: the command and the end of its output. */
+function proofEvidence(command, output) {
+  const last = tail(inert(output)).split("\n").filter((l) => l.trim()).slice(-3).join(" / ");
+  return `\`${inert(command)}\` exited 0 after deploy: ${last || "(no output)"}`;
+}
+
+/**
+ * The one comment for proofs that failed, with a hash of their outputs so a
+ * repeat failure with the same output is not posted again.
+ */
+function failureComment(failed, source) {
+  const parts = failed.map((f) =>
+    `- [ ] ${inert(f.text)}\n  Proof: \`${inert(f.command)}\` exited ${Number(f.exit)}:\n\n\`\`\`\n${tail(inert(f.output)).replace(/```/g, "` ` `")}\n\`\`\``);
+  const key = require("crypto").createHash("sha256")
+    .update(failed.map((f) => `${f.text}\n${f.exit}\n${f.output}`).join("\n"))
+    .digest("hex").slice(0, 16);
+  return `${FAILED_MARKER} ${key} -->\nProof run after ${inert(source)} failed; the box stays open:\n\n${parts.join("\n\n")}`;
+}
+
+/** True when the newest proof-failure comment carries the same hash. */
+function sameFailure(comments, login, text) {
+  const keyOf = (body) => (/^<!-- ticket-evidence:proof-failed ([0-9a-f]{16}) -->\n/.exec(body || "") || [])[1];
+  const key = keyOf(text);
+  const prior = (comments || []).filter((c) => c && c.user && c.user.login === login && c.user.type === "Bot"
+    && keyOf(c.body));
+  const last = prior[prior.length - 1];
+  return Boolean(key && last && keyOf(last.body) === key);
 }
 
 module.exports = {
   MARKER,
+  inert,
+  commandShape,
+  isTrustedAuthor,
+  PROOF_LABEL,
+  WORKFLOW_LOGIN,
+  pendingBlock,
+  readPending,
+  proofCommand,
+  dueProofs,
+  proofEvidence,
+  failureComment,
+  sameFailure,
   HOLD_LABELS,
   norm,
   parseLinks,
   parseEvidence,
   applyEvidence,
+  ticketBoxes,
   closeDecision,
   evidenceComment,
 };

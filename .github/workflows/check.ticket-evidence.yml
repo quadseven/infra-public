@@ -41,4 +41,4 @@ jobs:
         with:
           node-version: "24"
       - name: "node --test"
-        run: node --test .github/scripts/ticket-evidence/evidence.test.js .github/scripts/ticket-evidence/workflow.test.js
+        run: node --test .github/scripts/ticket-evidence/evidence.test.js .github/scripts/ticket-evidence/workflow.test.js .github/scripts/ticket-evidence/proofs.test.js .github/scripts/ticket-evidence/filing.test.js

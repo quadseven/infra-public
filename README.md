@@ -72,7 +72,7 @@ request. `reusable_docs.py` generates the reference page from the workflows.
 | `_reusable.aggregate-gate.yml` | one check a ruleset can require alone: fails when any other leg failed, was cancelled, skipped or never started ([guide](examples/aggregate-gate/README.md)) |
 | `_reusable.size-ratchet.yml` | enforce base-commit line ceilings and only lower oversized-file records on default-branch pushes ([guide](examples/size-ratchet/README.md)) |
 | `check.issue-close-completeness.yml` | reopen an issue closed as completed while its checkboxes are unticked |
-| `ticket-evidence.yml` | tick a ticket's boxes from the quoted evidence of a merged PR or an allowed evidence comment, then close it when no box is left |
+| `ticket-evidence.yml` | tick a ticket's boxes from the quoted evidence of a merged PR or an allowed evidence comment, then close it when no box is left; run recorded `Proof:` commands after a deploy or on a schedule and tick the boxes they prove; note a new ticket whose box names no proof |
 | `sync.public-repo-docs.yml` | open a PR that syncs a repo's `AGENTS.md`/`CLAUDE.md` with `templates/public-repo/` |
 
 ## Run and test locally
