@@ -43,9 +43,19 @@ const TICKET_LINE_RE = new RegExp(String.raw`^(?:#{3,6}\s+)?(?:ticket\s+)?` + RE
 const BOX_RE = /^[-*]\s+\[([ xX])\]\s+(.*)$/;
 const EXEMPT_RE = /out of scope|blocked by|reverse-if-wrong|candidate|further notes|notes$/;
 
-/** Whitespace collapsed and case folded: the only equality a quote gets. */
+/**
+ * Whitespace collapsed, case folded, markdown emphasis and code marks dropped,
+ * and trailing sentence punctuation dropped: a quote that only adds a final
+ * period or loses the backticks still names the same box. Words must match.
+ */
 function norm(text) {
-  return String(text || "").replace(/\s+/g, " ").trim().toLowerCase();
+  return String(text || "")
+    .replace(/[`*_]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.;:,]+$/, "")
+    .trim()
+    .toLowerCase();
 }
 
 /** The body without HTML comments and inline code spans. */

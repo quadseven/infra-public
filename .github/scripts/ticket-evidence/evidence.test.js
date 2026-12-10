@@ -69,6 +69,13 @@ test("a quote matches with whitespace and case folded, on the first line or the 
   assert.equal(whole.ticked.length, 1);
 });
 
+test("a quote that adds a final period or drops backticks still matches", () => {
+  const period = E.applyEvidence(TICKET, [{ text: "The guard runs on the deployed runner.", ticked: true, evidence: "t", proof: "" }]);
+  assert.equal(period.ticked.length, 1);
+  const marks = E.applyEvidence("- [ ] The `guard` runs on **the** deployed runner\n", [{ text: "The guard runs on the deployed runner", ticked: true, evidence: "t", proof: "" }]);
+  assert.equal(marks.ticked.length, 1);
+});
+
 test("a reworded quote ticks nothing", () => {
   const r = E.applyEvidence(TICKET, [{ text: "The guard runs on a runner", ticked: true, evidence: "t", proof: "" }]);
   assert.equal(r.ticked.length, 0);
