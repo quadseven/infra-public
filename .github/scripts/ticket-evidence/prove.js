@@ -4,10 +4,13 @@
 // each only if it has a read-only shape (evidence.js commandShape), without a
 // shell.
 //
-// The job that runs this holds a read-only token and no secrets: a proof is a
-// read-only probe, and nothing it runs can write through this job. Each
-// command runs once, as argv with no shell, with a timeout; its exit status is the verdict
-// (0 passes) and the end of its output is the evidence.
+// The job holds one credential, the workflow token scoped to `issues: read`
+// and `contents: read`, and no repository secret. Only a `gh` proof gets that
+// token in its environment, because `gh` needs it to read; curl and the DNS
+// tools run with PATH and HOME alone. The token value is also scrubbed from
+// every output before it can reach a comment. Each command runs once, as argv
+// with no shell, with a timeout; its exit status is the verdict (0 passes) and
+// the end of its output is the evidence.
 //
 // Input: PROOFS, a JSON array of {issue, text, command}. Output: a JSON array
 // of {issue, text, command, exit, output}, written to GITHUB_OUTPUT as
@@ -21,6 +24,22 @@ const fs = require("fs");
 const TIMEOUT_MS = 60_000;
 const OUTPUT_CAP = 4000;
 
+/** The environment for one proof: the token only for gh, nothing else inherited. */
+function proofEnv(prog, env = process.env) {
+  const base = { PATH: env.PATH || "/usr/bin:/bin", HOME: env.HOME || "/tmp" };
+  if (prog !== "gh") return base;
+  const out = { ...base, GH_PROMPT_DISABLED: "1" };
+  if (env.GH_TOKEN) out.GH_TOKEN = env.GH_TOKEN;
+  if (env.GH_REPO) out.GH_REPO = env.GH_REPO;
+  return out;
+}
+
+/** Output with the token value, if it ever appears, replaced. */
+function scrub(output, token = process.env.GH_TOKEN) {
+  const text = String(output || "");
+  return token && token.length >= 8 ? text.split(token).join("***") : text;
+}
+
 function defaultRun(command, timeoutMs) {
   // No shell: the command is re-checked here and run as plain argv, so a
   // record that slipped past every earlier check still cannot chain, pipe,
@@ -29,6 +48,7 @@ function defaultRun(command, timeoutMs) {
   if (!shape.ok) return { exit: 126, output: `refused: ${shape.why}` };
   const [prog, ...args] = shape.argv;
   const r = spawnSync(prog, args, {
+    env: proofEnv(prog),
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
@@ -47,7 +67,8 @@ function runProofs(proofs, { timeoutMs = TIMEOUT_MS, run = defaultRun } = {}) {
   return (proofs || []).map((p) => {
     const { exit, output } = run(p.command, timeoutMs);
     const out = String(output || "");
-    return { ...p, exit, output: out.length > OUTPUT_CAP ? out.slice(-OUTPUT_CAP) : out };
+    const clean = scrub(out);
+    return { ...p, exit, output: clean.length > OUTPUT_CAP ? clean.slice(-OUTPUT_CAP) : clean };
   });
 }
 
@@ -68,4 +89,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { runProofs };
+module.exports = { runProofs, proofEnv, scrub };

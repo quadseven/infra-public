@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const E = require("./evidence.js");
-const { runProofs } = require("./prove.js");
+const { runProofs, proofEnv, scrub } = require("./prove.js");
 
 const BOT = E.WORKFLOW_LOGIN;
 const TICKET = "## Acceptance criteria\n\n- [x] Code box\n- [ ] Live box\n- [ ] Prose box\n";
@@ -163,7 +163,7 @@ test("settle comments a failing proof once and leaves the ticket open", async ()
   assert.equal(again.createComment.length, 0);
 });
 
-test("the prove job is read-only and gets no secret", () => {
+test("the prove job holds only read scopes and no repository secret", () => {
   const yaml = fs.readFileSync(WORKFLOW, "utf8");
   const prove = yaml.slice(yaml.indexOf("\n  prove:"), yaml.indexOf("\n  settle:"));
   assert.match(prove, /permissions:\n {6}issues: read\n {6}contents: read\n/);
@@ -250,4 +250,24 @@ test("command output cannot forge a failure key or a record", () => {
   assert.equal((body.match(/<!--/g) || []).length, 1);
   assert.ok(!E.sameFailure([{ user: { login: BOT, type: "Bot" }, body: `x\n${out}` }], BOT, body));
   assert.doesNotMatch(E.proofEvidence("dig x", out), /<!--/);
+});
+
+test("only a gh proof sees the token, and its value never reaches the output", () => {
+  const env = { PATH: "/bin", HOME: "/h", GH_TOKEN: "ghs_secretvalue123", GH_REPO: "o/r", OTHER: "x" };
+  assert.deepEqual(proofEnv("curl", env), { PATH: "/bin", HOME: "/h" });
+  assert.deepEqual(proofEnv("dig", env), { PATH: "/bin", HOME: "/h" });
+  assert.equal(proofEnv("gh", env).GH_TOKEN, "ghs_secretvalue123");
+  assert.equal(proofEnv("gh", env).OTHER, undefined);
+  assert.equal(scrub("token ghs_secretvalue123 leaked", "ghs_secretvalue123"), "token *** leaked");
+  const rs = runProofs([{ issue: 1, text: "a", command: "gh api x" }], {
+    run: () => ({ exit: 1, output: `auth ${process.env.GH_TOKEN || ""}` }),
+  });
+  assert.doesNotMatch(rs[0].output, /ghs_/);
+});
+
+test("the prove job's comment says what credential it holds", () => {
+  const yaml = fs.readFileSync(WORKFLOW, "utf8");
+  const prove = yaml.slice(yaml.indexOf("\n  prove:"), yaml.indexOf("\n  settle:"));
+  assert.doesNotMatch(prove, /No secret is passed/);
+  assert.match(prove, /only the workflow token/);
 });

@@ -18,7 +18,7 @@ name: _reusable · ticket evidence
 # in the workflow's own evidence comment and the ticket gets `awaiting-proof`.
 # After a successful deploy (workflow_run), on a schedule, or by hand, the
 # collect, prove and settle jobs run each recorded command once with a
-# read-only token and no secrets: exit 0 ticks the box with the end of the
+# workflow token at read scopes, handed to gh proofs only, and no repository secret: exit 0 ticks the box with the end of the
 # output quoted and closes the ticket when it was the last box; a failure
 # comments the output once and leaves the ticket open. Commands are read only
 # from the workflow identity's comments, never from the editable ticket body.
@@ -193,8 +193,8 @@ jobs:
 
   # --- proof runs: after a deploy (workflow_run), on a schedule, or by hand --
   #
-  # collect reads the recorded proofs, prove runs them with a read-only token
-  # and no secrets, settle ticks the passing boxes and comments the failures.
+  # collect reads the recorded proofs, prove runs them with the workflow token at read scopes
+  # (gh proofs only) and no repository secret, settle ticks the passing boxes and comments the failures.
   # Commands come only from the workflow identity's own evidence comments.
 
   collect:
@@ -247,7 +247,9 @@ jobs:
     if: needs.collect.outputs.proofs != '' && needs.collect.outputs.proofs != '[]'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 25
-    # Read-only: a proof is a probe. No secret is passed to this job.
+    # A proof is a probe. The job holds only the workflow token, scoped to
+    # issues and contents read, and no repository secret; prove.js hands the
+    # token to gh proofs alone and scrubs its value from every output.
     permissions:
       issues: read
       contents: read
