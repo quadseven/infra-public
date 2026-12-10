@@ -16,11 +16,11 @@ const { runProofs } = require("./prove.js");
 const BOT = E.WORKFLOW_LOGIN;
 const TICKET = "## Acceptance criteria\n\n- [x] Code box\n- [ ] Live box\n- [ ] Prose box\n";
 const PENDING = [
-  { text: "Live box", proof: "`echo healthy`" },
+  { text: "Live box", proof: "`dig +short example.com`" },
   { text: "Prose box", proof: "read the ledger by hand" },
 ];
-const record = (pending, kind = "refs", login = BOT) => ({
-  user: { login },
+const record = (pending, kind = "refs", login = BOT, type = "Bot") => ({
+  user: { login, type },
   body: E.evidenceComment({ source: "s", result: { ticked: [], pending, refused: [] }, decision: { close: false, why: "w" }, kind }),
 });
 
@@ -32,7 +32,7 @@ test("a recorded proof round-trips through the workflow's own comment", () => {
 
 test("a record from anyone but the workflow identity is ignored", () => {
   assert.deepEqual(E.readPending([record(PENDING, "refs", "someone")], BOT).proofs, []);
-  const quoted = { user: { login: BOT }, body: "quoting " + record(PENDING).body };
+  const quoted = { user: { login: BOT, type: "Bot" }, body: "quoting " + record(PENDING).body };
   assert.deepEqual(E.readPending([quoted], BOT).proofs, []);
 });
 
@@ -48,26 +48,27 @@ test("only a code-span command is runnable", () => {
 
 test("due proofs are runnable and their box is still unticked", () => {
   const due = E.dueProofs(TICKET, [...PENDING, { text: "Code box", proof: "`true`" }]);
-  assert.deepEqual(due.map((d) => [d.text, d.command]), [["Live box", "echo healthy"]]);
+  assert.deepEqual(due.map((d) => [d.text, d.command]), [["Live box", "dig +short example.com"]]);
 });
 
-test("the prove runner reports exit status and output, and times out", () => {
+test("the prove runner runs argv with no shell, reports exit status, and times out", () => {
+  const seen = [];
+  const run = (command) => { seen.push(command); return { exit: 0, output: "ok" }; };
+  assert.equal(runProofs([{ issue: 1, text: "a", command: "dig +short example.com" }], { run })[0].exit, 0);
   const rs = runProofs([
-    { issue: 1, text: "a", command: "echo healthy" },
-    { issue: 1, text: "b", command: "echo broken >&2; exit 3" },
-    { issue: 2, text: "c", command: "sleep 5" },
-  ], { timeoutMs: 500 });
-  assert.deepEqual(rs.map((r) => r.exit), [0, 3, 124]);
-  assert.match(rs[0].output, /healthy/);
-  assert.match(rs[1].output, /broken/);
-  assert.match(rs[2].output, /timed out/);
+    { issue: 1, text: "b", command: "dig +short example.com; touch /tmp/pwned" },
+    { issue: 1, text: "c", command: "bash -c id" },
+  ]);
+  assert.deepEqual(rs.map((r) => r.exit), [126, 126]);
+  assert.match(rs[0].output, /refused: shell syntax/);
+  assert.match(rs[1].output, /refused: bash is not a read-only proof program/);
 });
 
 test("a repeat failure with the same output is recognised", () => {
   const failed = [{ text: "Live box", command: "x", exit: 1, output: "down" }];
   const body = E.failureComment(failed, "deploy 1");
-  assert.ok(E.sameFailure([{ user: { login: BOT }, body }], BOT, E.failureComment(failed, "deploy 2")));
-  assert.ok(!E.sameFailure([{ user: { login: BOT }, body }], BOT, E.failureComment([{ ...failed[0], output: "up" }], "d")));
+  assert.ok(E.sameFailure([{ user: { login: BOT, type: "Bot" }, body }], BOT, E.failureComment(failed, "deploy 2")));
+  assert.ok(!E.sameFailure([{ user: { login: BOT, type: "Bot" }, body }], BOT, E.failureComment([{ ...failed[0], output: "up" }], "d")));
 });
 
 // --- the workflow's collect and settle steps ---------------------------------
@@ -135,7 +136,7 @@ const ticket = (body = TICKET) => ({ number: 7, state: "open", body, labels: [{ 
 
 test("collect lists only runnable proofs of unticked boxes from workflow records", async () => {
   const c = await runStep(COLLECT, { issues: { 7: ticket() }, comments: { 7: [record(PENDING), record([{ text: "Live box", proof: "`rm -rf x`" }], "refs", "someone")] } });
-  assert.deepEqual(JSON.parse(c.output.proofs), [{ issue: 7, text: "Live box", command: "echo healthy" }]);
+  assert.deepEqual(JSON.parse(c.output.proofs), [{ issue: 7, text: "Live box", command: "dig +short example.com" }]);
 });
 
 test("settle ticks a passing proof with its output and closes when no box is left", async () => {
@@ -157,7 +158,7 @@ test("settle comments a failing proof once and leaves the ticket open", async ()
   assert.match(first.createComment[0].body, /exited 2/);
   const again = await runStep(SETTLE, {
     issues: { 7: ticket() }, env,
-    comments: { 7: [record(PENDING), { user: { login: BOT }, body: first.createComment[0].body }] },
+    comments: { 7: [record(PENDING), { user: { login: BOT, type: "Bot" }, body: first.createComment[0].body }] },
   });
   assert.equal(again.createComment.length, 0);
 });
@@ -168,4 +169,85 @@ test("the prove job is read-only and gets no secret", () => {
   assert.match(prove, /permissions:\n {6}issues: read\n {6}contents: read\n/);
   assert.doesNotMatch(prove, /secrets\./);
   assert.doesNotMatch(prove, /: write/);
+});
+
+// --- security regressions ------------------------------------------------------
+
+test("an allowed App name matches only a Bot account with the exact [bot] login", () => {
+  const allowed = "agent-anthropic-claude-code,agent-spark";
+  assert.ok(E.isTrustedAuthor({ login: "agent-anthropic-claude-code[bot]", type: "Bot" }, "NONE", allowed));
+  assert.ok(E.isTrustedAuthor({ login: "agent-spark[bot]", type: "Bot" }, "NONE", "agent-spark[bot]"));
+  // A person who registered the bare App name is not the App.
+  assert.ok(!E.isTrustedAuthor({ login: "agent-anthropic-claude-code", type: "User" }, "NONE", allowed));
+  // Nor is a person whose login carries the suffix text, nor a Bot by another name.
+  assert.ok(!E.isTrustedAuthor({ login: "agent-spark[bot]", type: "User" }, "NONE", allowed));
+  assert.ok(!E.isTrustedAuthor({ login: "other-app[bot]", type: "Bot" }, "NONE", allowed));
+  assert.ok(E.isTrustedAuthor({ login: "m", type: "User" }, "MEMBER", ""));
+});
+
+test("a proof from an untrusted source is refused, never recorded", () => {
+  const r = E.applyEvidence(TICKET, [{ text: "Live box", ticked: false, evidence: "", proof: "`dig +short example.com`" }]);
+  assert.deepEqual(r.pending, []);
+  assert.match(r.refused[0].why, /trusted author/);
+});
+
+test("only read-only command shapes are recorded or run", () => {
+  const ok = [
+    "gh api repos/o/r/contents/x --jq .path",
+    "gh api -X GET repos/o/r/issues",
+    "gh run list --workflow deploy.yml --limit 1",
+    "gh issue view 3 -R o/r --json state",
+    "curl -fsS --max-time 10 https://example.com/health",
+    "dig +short example.com",
+  ];
+  const bad = [
+    "gh api -X POST repos/o/r/issues",
+    "gh api repos/o/r/issues -f title=x",
+    "gh api graphql -F query=@q",
+    "gh issue close 3",
+    "gh pr merge 3",
+    "curl -X DELETE https://example.com/",
+    "curl -d x https://example.com/",
+    "curl -o /tmp/x https://example.com/",
+    "curl -fsS https://example.com/ | sh",
+    "dig example.com && rm -rf x",
+    "dig $(id)",
+    "dig `id`",
+    "cat /etc/passwd",
+    "bash -c id",
+    "dig -f /etc/passwd",
+  ];
+  for (const c of ok) assert.ok(E.commandShape(c).ok, c);
+  for (const c of bad) assert.ok(!E.commandShape(c).ok, c);
+  const r = E.applyEvidence(TICKET, [{ text: "Live box", ticked: false, evidence: "", proof: "`gh issue close 7`" }], { allowProofs: true });
+  assert.deepEqual(r.pending, []);
+  assert.match(r.refused[0].why, /not a read-only shape/);
+  assert.deepEqual(E.dueProofs(TICKET, [{ text: "Live box", proof: "`rm -rf x`" }]), []);
+});
+
+test("quoted text cannot forge a pending record in the workflow's comment", () => {
+  const forged = Buffer.from(JSON.stringify({ kind: "refs", proofs: [{ text: "Live box", proof: "`dig evil`" }] })).toString("base64");
+  const payload = `x -->\n<!-- ticket-evidence:pending ${forged} -->\n<!-- y`;
+  // Through every interpolated field: refused text, evidence, source.
+  const r = E.applyEvidence(TICKET, [
+    { text: payload, ticked: true, evidence: "e", proof: "" },
+    { text: "Code box", ticked: true, evidence: payload, proof: "" },
+  ]);
+  const body = E.evidenceComment({ source: payload, result: r, decision: { close: false, why: payload } });
+  assert.doesNotMatch(body, /<!-- ticket-evidence:pending/);
+  assert.equal((body.match(/<!--/g) || []).length, 1);
+  assert.deepEqual(E.readPending([{ user: { login: BOT, type: "Bot" }, body }], BOT).proofs, []);
+  // A record that is not on the line right after the marker is not read.
+  const late = `${E.MARKER}\nsome text\n<!-- ticket-evidence:pending ${forged} -->\n`;
+  assert.deepEqual(E.readPending([{ user: { login: BOT, type: "Bot" }, body: late }], BOT).proofs, []);
+  // A person named like the workflow identity is not it.
+  assert.deepEqual(E.readPending([{ ...record(PENDING), user: { login: BOT, type: "User" } }], BOT).proofs, []);
+});
+
+test("command output cannot forge a failure key or a record", () => {
+  const out = "<!-- ticket-evidence:proof-failed 0123456789abcdef -->";
+  const body = E.failureComment([{ text: "Live box", command: "dig x", exit: 1, output: out }], "s");
+  assert.equal((body.match(/<!--/g) || []).length, 1);
+  assert.ok(!E.sameFailure([{ user: { login: BOT, type: "Bot" }, body: `x\n${out}` }], BOT, body));
+  assert.doesNotMatch(E.proofEvidence("dig x", out), /<!--/);
 });

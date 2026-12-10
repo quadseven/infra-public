@@ -1,10 +1,12 @@
 "use strict";
 
-// Runs the due `Proof:` commands of the ticket evidence workflow's prove job.
+// Runs the due `Proof:` commands of the ticket evidence workflow's prove job,
+// each only if it has a read-only shape (evidence.js commandShape), without a
+// shell.
 //
 // The job that runs this holds a read-only token and no secrets: a proof is a
 // read-only probe, and nothing it runs can write through this job. Each
-// command runs once under bash with a timeout; its exit status is the verdict
+// command runs once, as argv with no shell, with a timeout; its exit status is the verdict
 // (0 passes) and the end of its output is the evidence.
 //
 // Input: PROOFS, a JSON array of {issue, text, command}. Output: a JSON array
@@ -12,6 +14,7 @@
 // `results` when that is set, else printed.
 
 const { spawnSync } = require("child_process");
+const { commandShape } = require("./evidence.js");
 const crypto = require("crypto");
 const fs = require("fs");
 
@@ -19,7 +22,13 @@ const TIMEOUT_MS = 60_000;
 const OUTPUT_CAP = 4000;
 
 function defaultRun(command, timeoutMs) {
-  const r = spawnSync("bash", ["-c", command], {
+  // No shell: the command is re-checked here and run as plain argv, so a
+  // record that slipped past every earlier check still cannot chain, pipe,
+  // redirect or substitute.
+  const shape = commandShape(command);
+  if (!shape.ok) return { exit: 126, output: `refused: ${shape.why}` };
+  const [prog, ...args] = shape.argv;
+  const r = spawnSync(prog, args, {
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
