@@ -633,7 +633,8 @@ def fleet_of(root: Path, refs: dict[str, str]) -> None:
         (wf / "check.workflow-hygiene.yml").write_text(hygiene_workflow(ref))
 
 
-THREE_PINS = {"o/grug": SHA_NEW, "o/macchina": SHA_OLD, "o/ledger": SHA_MID}
+ALLOWED_FIXTURE_REPOS = frozenset({"o/alpha", "o/beta", "o/gamma", "o/delta"})
+THREE_PINS = {"o/alpha": SHA_NEW, "o/beta": SHA_OLD, "o/gamma": SHA_MID}
 
 
 class CrossRepoRefPins(unittest.TestCase):
@@ -682,7 +683,7 @@ class CrossRepoRefPins(unittest.TestCase):
             plan, summary = build_plan(Path(tmp))
         self.assertEqual(
             sorted(i["repo"] for i in plan["issues"]),
-            ["o/grug", "o/ledger", "o/macchina"],
+            ["o/alpha", "o/beta", "o/gamma"],
         )
         for sha in (SHA_NEW, SHA_MID, SHA_OLD):
             self.assertIn(sha, summary)
@@ -703,14 +704,23 @@ class CrossRepoRefPins(unittest.TestCase):
             )
             _, occs = scan(root)
             entries, _ = analyse(settings(occs), read_pins(root))
-        self.assertNotIn("o/grug", entries)
-        for repo, sha, n in (("o/macchina", SHA_OLD, 31), ("o/ledger", SHA_MID, 22)):
+        self.assertNotIn("o/alpha", entries)
+        for repo, sha, n in (("o/beta", SHA_OLD, 31), ("o/gamma", SHA_MID, 22)):
             (e,) = entries[repo]
             self.assertEqual(e.kind, "defect")
             self.assertEqual(e.target, SHA_HEAD)
             self.assertIn(f"{n} commit(s) behind {LINTER_REPO}", e.change)
             self.assertIn(f"`ref: {SHA_HEAD}`", e.change)
             self.assertIn(f"`ref: {sha}`", e.change)
+
+    def test_three_pins_uses_only_generic_placeholder_repos(self):
+        disallowed = sorted(set(THREE_PINS) - ALLOWED_FIXTURE_REPOS)
+        self.assertEqual(
+            disallowed,
+            [],
+            f"THREE_PINS must use only approved generic placeholder repos "
+            f"({sorted(ALLOWED_FIXTURE_REPOS)}); found {disallowed}",
+        )
 
     def test_kept_pin_behind_head_is_still_a_defect(self):
         with tempfile.TemporaryDirectory() as tmp:

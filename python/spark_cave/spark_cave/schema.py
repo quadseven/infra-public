@@ -3,7 +3,7 @@
 A cloud service enqueues a `FallbackJob` (carrying a `persona` so an on-prem
 connector can route it to the right GPU model); the connector publishes a
 `FallbackResult` back. Persona-generic so distinct services (e.g. a
-`code-review` and a `meal-gen` persona) share one contract. Pure dataclasses +
+`code-review` and a `doc-summary` persona) share one contract. Pure dataclasses +
 JSON round-trip + a deterministic FIFO dedup key. No I/O, no boto3.
 """
 
