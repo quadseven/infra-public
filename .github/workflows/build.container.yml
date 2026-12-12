@@ -25,8 +25,9 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: "Runner label/pool. Caller picks per the tier policy (native CPU for the target arch)."
-        required: true
+        description: "Runner label/pool. Default GitHub-hosted amd64; pick a label with native CPU for the target arch (ubuntu-24.04-arm for arm64). Override with a self-hosted/ARC pool only from a private repo, where hosted minutes are billed."
+        required: false
+        default: "ubuntu-latest"
         type: string
       environment:
         description: |
