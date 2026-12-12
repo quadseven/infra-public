@@ -189,7 +189,7 @@ Chief reads the PR body and holds the merge until each gate passes:
 - `## Why` (or `## Summary`) with at least 5 words.
 - `## Acceptance criteria` (or `## Test plan`) with at least 3 non-empty bullets.
 - A `Size: XS|S|M|L` line. `XL` fails: split the work.
-- `## Out of scope`, not empty.
+- `## Out of scope`, non-empty.
 - A plain-text ticket link: `Refs #N` or `Part of #N` (`Refs owner/name#N` across repos), never a markdown link. Every ticket named is an epic or sits under one.
 - linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it. Live source: the grug README in `quadseven/grug`, whose chief-check defines these boxes.
 - An unticked `## Operator steps before merge` step holds the PR for the operator.
