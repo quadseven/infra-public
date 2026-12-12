@@ -111,6 +111,11 @@ None is needed for the lint, test and build-only paths.
   product words) from an SSM parameter through an AWS role you supply.
 - **Runners.** Every reusable takes a runner input. The defaults are
   GitHub-hosted runners; point them at your own pool if you have one.
+  A public repository keeps the hosted default: its Actions minutes
+  are free, and a self-hosted pool is shared capacity. Take a
+  self-hosted label only for a job that needs a private network, a
+  cluster, a real device, a secret that must not leave your machines, or
+  a signing identity held on one of them.
 
 ## Scripts and packages
 

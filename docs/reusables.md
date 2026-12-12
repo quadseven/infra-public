@@ -235,7 +235,7 @@ Run on PRs by: `canary.build-container.yml`. Tested by: nothing in this reposito
 
 | Name | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `runner` | string | yes |  | Runner label/pool. Caller picks per the tier policy (native CPU for the target arch). |
+| `runner` | string | no | `ubuntu-latest` | Runner label/pool. Default GitHub-hosted amd64; pick a label with native CPU for the target arch (ubuntu-24.04-arm for arm64). Override with a self-hosted/ARC pool only from a private repo, where hosted minutes are billed. |
 | `environment` | string | no | ` ` | Optional GitHub deployment environment for the build job. Set this when the ECR role's OIDC trust is scoped to an environment subject (sub=repo:OWNER/REPO:environment:NAME) rather than a branch ref. A `uses:` (reusable-call) job in the CALLER cannot set `environment`, so the subject is fixed here instead. Default "" = no environment (subject is the branch ref, the common case). |
 | `image` | string | no | ` ` | Image repo path WITHOUT tag. Either a full ref (ghcr.io/owner/repo) or, when the `registry` secret is set, just the repo path (e.g. my-service) - the secret is prepended. Required when push=true. |
 | `tag` | string | no | ` ` | Image tag to push. |
