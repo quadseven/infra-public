@@ -191,7 +191,7 @@ Chief reads the PR body and holds the merge until each gate passes:
 - A `Size: XS|S|M|L` line. `XL` fails: split the work.
 - `## Out of scope`, not empty.
 - A plain-text ticket link: `Refs #N` or `Part of #N` (`Refs owner/name#N` across repos), never a markdown link. Every ticket named is an epic or sits under one.
-- linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it.
+- linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it. Live source: the grug README in `quadseven/grug`, whose chief-check defines these boxes.
 - An unticked `## Operator steps before merge` step holds the PR for the operator.
 
 Text in HTML comments counts for nothing, so a repo PR template is not a DoR body. Editing the body re-runs Chief. A body with an agent marker (such as a session link) from an App author, or a Loom lane footer, gets a neutral Chief: `Hunt Plan skipped`. Neutral passes. A body with no marker gets the full check, so write the full shape every time.
