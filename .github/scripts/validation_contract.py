@@ -40,6 +40,13 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from workflow_yaml import (
+    has_pull_request_trigger,
+    is_block_scalar,
+    read_block_scalar,
+    unquote_scalar,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONTRACT = Path(".loom/validation.conf")
 
@@ -54,15 +61,8 @@ FIELD_COUNT = 4
 # A command that hangs must not hang CI with it.
 DEFAULT_COMMAND_TIMEOUT = 900
 
-# A `run:` block scalar opener (`|`, `|-`, `>`, `>-`, with an optional
-# explicit indentation indicator) versus a one-line `run: <script>`.
-BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*$")
 LIST_ITEM_RE = re.compile(r"^(\s*)-\s+(.*)$")
 KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*):\s*(.*)$")
-# The top-level trigger block. `on:` unindented, so a job key or a step key
-# of the same name cannot be mistaken for it.
-ON_HEADER_RE = re.compile(r"^on:\s*(.*)$")
-PR_TRIGGER_RE = re.compile(r"^\s{2}pull_request:\s*")
 # Shell syntax a contract command may not carry. A contract command is one
 # command, run directly; anything here is a shell script, and running one
 # means handing the text of a repository file to a shell (ruff S602).
@@ -101,6 +101,32 @@ def shell_operator(command: str) -> str | None:
     return found.group(0) if found else None
 
 
+def _parse_contract_line(
+    lineno: int, line: str
+) -> tuple[ContractEntry | None, str | None]:
+    fields = [field.strip() for field in line.split("|")]
+    if len(fields) != FIELD_COUNT:
+        return None, (
+            f"{lineno}: expected {FIELD_COUNT} fields "
+            f"(`kind | command | workflow | step`), got {len(fields)}: {line}"
+        )
+    if any(not field for field in fields):
+        return None, f"{lineno}: empty field: {line}"
+    kind = fields[0]
+    if kind not in KINDS:
+        return None, (
+            f"{lineno}: unknown kind {kind!r} "
+            f"(expected one of {', '.join(KINDS)}): {line}"
+        )
+    operator = shell_operator(fields[1])
+    if operator is not None:
+        return None, (
+            f"{lineno}: {operator!r} is shell syntax, and a contract command is one "
+            f"command run directly - give each command of that step its own line: {line}"
+        )
+    return ContractEntry(lineno, kind, fields[1], fields[2], fields[3]), None
+
+
 def parse_contract(text: str) -> tuple[list[ContractEntry], list[str]]:
     """Parse contract text into entries and the errors found while parsing.
 
@@ -113,30 +139,11 @@ def parse_contract(text: str) -> tuple[list[ContractEntry], list[str]]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        fields = [field.strip() for field in line.split("|")]
-        if len(fields) != FIELD_COUNT:
-            errors.append(
-                f"{lineno}: expected {FIELD_COUNT} fields "
-                f"(`kind | command | workflow | step`), got {len(fields)}: {line}"
-            )
-            continue
-        if any(not field for field in fields):
-            errors.append(f"{lineno}: empty field: {line}")
-            continue
-        kind = fields[0]
-        if kind not in KINDS:
-            errors.append(
-                f"{lineno}: unknown kind {kind!r} (expected one of {', '.join(KINDS)}): {line}"
-            )
-            continue
-        operator = shell_operator(fields[1])
-        if operator is not None:
-            errors.append(
-                f"{lineno}: {operator!r} is shell syntax, and a contract command is one "
-                f"command run directly - give each command of that step its own line: {line}"
-            )
-            continue
-        entries.append(ContractEntry(lineno, kind, fields[1], fields[2], fields[3]))
+        entry, error = _parse_contract_line(lineno, line)
+        if error is not None:
+            errors.append(error)
+        elif entry is not None:
+            entries.append(entry)
     if not entries and not errors:
         errors.append(
             "no commands: a contract with no commands tells a lane to run nothing"
@@ -160,6 +167,37 @@ def check_order(entries: list[ContractEntry]) -> list[str]:
     return errors
 
 
+def _apply_step_key(
+    key: str,
+    value: str,
+    lines: list[str],
+    index: int,
+    step_indent: int | None,
+    state: dict[str, str],
+    steps: list[WorkflowStep],
+) -> int:
+    if key == "name":
+        state["name"] = _scalar(value)
+        state["working_directory"] = ""
+        return index
+    if key == "working-directory":
+        state["working_directory"] = _scalar(value)
+        return index
+    if key == "run":
+        if is_block_scalar(value):
+            script, index = _block_scalar(lines, index - 1, step_indent)
+        else:
+            script = value.strip()
+        steps.append(WorkflowStep(state["name"], script, state["working_directory"]))
+        return index
+    # Any other step key (`uses:`, `with:`, `env:`, `if:` ...) belongs to a
+    # step of its own; only `name:`, `run:` and `working-directory:` describe
+    # the step the contract can name.
+    state["name"] = ""
+    state["working_directory"] = ""
+    return index
+
+
 def parse_steps(text: str) -> list[WorkflowStep]:
     """Every named `run:` step in a workflow, in file order.
 
@@ -171,7 +209,7 @@ def parse_steps(text: str) -> list[WorkflowStep]:
     steps: list[WorkflowStep] = []
     lines = text.splitlines()
     step_indent: int | None = None
-    name = working_directory = ""
+    state = {"name": "", "working_directory": ""}
     index = 0
     while index < len(lines):
         rest = _step_item_text(lines[index], step_indent)
@@ -183,24 +221,7 @@ def parse_steps(text: str) -> list[WorkflowStep]:
             step_indent = len(item.group(1))
         pair = KEY_RE.match(rest)
         key, value = (pair.group(1), pair.group(2)) if pair else ("", "")
-        index += 1
-        if key == "name":
-            name = _scalar(value)
-            working_directory = ""
-        elif key == "working-directory":
-            working_directory = _scalar(value)
-        elif key == "run":
-            if BLOCK_SCALAR_RE.match(value.strip()):
-                script, index = _block_scalar(lines, index - 1, step_indent)
-            else:
-                script = value.strip()
-            steps.append(WorkflowStep(name, script, working_directory))
-        else:
-            # Any other step key (`uses:`, `with:`, `env:`, `if:` ...) belongs
-            # to a step of its own; only `name:`, `run:` and
-            # `working-directory:` describe the step the contract can name.
-            name = ""
-            working_directory = ""
+        index = _apply_step_key(key, value, lines, index + 1, step_indent, state, steps)
     return [step for step in steps if step.name]
 
 
@@ -227,23 +248,16 @@ def _block_scalar(
 ) -> tuple[str, int]:
     """Collect the lines of a block scalar opened at `index`, and the index
     of its first line after the block."""
-    body: list[str] = []
-    index += 1
-    while index < len(lines):
-        line = lines[index]
-        if line.strip() and (len(line) - len(line.lstrip())) <= (step_indent or 0):
-            break
-        body.append(line)
-        index += 1
-    return "\n".join(body), index
+    return read_block_scalar(
+        lines, index, (step_indent or 0) + 1, join_with="\n", strip_lines=False
+    )
 
 
 def _scalar(value: str) -> str:
     """A YAML scalar as written: quotes stripped, block markers emptied."""
-    text = value.strip()
-    if BLOCK_SCALAR_RE.match(text):
+    if is_block_scalar(value):
         return ""
-    return text.strip("\"'")
+    return unquote_scalar(value)
 
 
 def is_pull_request_workflow(text: str) -> bool:
@@ -252,31 +266,7 @@ def is_pull_request_workflow(text: str) -> bool:
     `pull_request_target` is a different trigger and does not count: the
     contract may only claim checks a pull request actually runs.
     """
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        header = ON_HEADER_RE.match(line)
-        if not header:
-            continue
-        if "pull_request" in _trigger_list(header.group(1)):
-            return True
-        if _block_declares_pull_request(lines, index + 1):
-            return True
-    return False
-
-
-def _trigger_list(value: str) -> set[str]:
-    """The triggers named inline (`on: [pull_request]`, `on: pull_request`)."""
-    cleaned = value.strip().strip("[]{}").replace('"', "").replace("'", "")
-    return {part.strip() for part in cleaned.split(",") if part.strip()}
-
-
-def _block_declares_pull_request(lines: list[str], start: int) -> bool:
-    for line in lines[start:]:
-        if line.strip() and not line[:1].isspace():
-            return False
-        if PR_TRIGGER_RE.match(line):
-            return True
-    return False
+    return has_pull_request_trigger(text.splitlines())
 
 
 def command_matches(command: str, run_script: str) -> bool:

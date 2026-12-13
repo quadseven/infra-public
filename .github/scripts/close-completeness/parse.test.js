@@ -301,3 +301,36 @@ test("findReopenNote skips a quoted or inline marker", () => {
   const inline = { id: 2, user: { login: "github-actions[bot]" }, body: "see " + reopenNote(["a"]) };
   assert.equal(findReopenNote([quoted, inline]), undefined);
 });
+
+const { EXEMPT_RE } = require("./parse.js");
+
+test("EXEMPT_RE is exported and matches all exempt section names", () => {
+  assert.ok(EXEMPT_RE instanceof RegExp);
+  for (const name of ["out of scope", "blocked by", "reverse-if-wrong", "candidate", "further notes", "notes"]) {
+    assert.ok(EXEMPT_RE.test(name), name);
+  }
+  assert.equal(EXEMPT_RE.test("acceptance criteria"), false);
+});
+
+test("bold exempt header skips subsequent boxes when not tracking a bullet", () => {
+  const body = ["## Acceptance criteria", "", "- [x] done", "", "**Out of scope**", "", "- [ ] ignored"].join("\n");
+  assert.deepEqual(parseChecklist(body), { unchecked: [], total: 1 });
+});
+
+test("bold line immediately after an open bullet flushes it without entering an exempt section", () => {
+  const body = ["- [ ] open item", "**Out of scope**", "- [ ] still counted"].join("\n");
+  assert.deepEqual(findUncheckedItems(body), ["open item", "still counted"]);
+});
+
+test("continuation text is capped at 150 characters across multiple lines", () => {
+  const first = "a".repeat(140);
+  const body = [`- [ ] ${first}`, "b".repeat(50), "c".repeat(50)].join("\n");
+  const [item] = findUncheckedItems(body);
+  assert.equal(item.length, 150);
+  assert.equal(item, `${first} ${"b".repeat(9)}`);
+});
+
+test("consecutive mixed hyphen and asterisk bullets all count and flush in order", () => {
+  const body = ["- [ ] first", "* [ ] second", "- [x] third", "* [X] fourth", "- [ ] fifth"].join("\n");
+  assert.deepEqual(parseChecklist(body), { unchecked: ["first", "second", "fifth"], total: 5 });
+});

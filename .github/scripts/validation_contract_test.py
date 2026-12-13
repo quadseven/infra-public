@@ -43,6 +43,7 @@ from validation_contract import (
     parse_steps,
     run_commands,
 )
+from workflow_yaml import read_block_scalar, unquote_scalar
 
 # A pull-request workflow with one named run step, an inline `run:`, in the
 # shape every check.*.yml here uses.
@@ -218,6 +219,34 @@ class StepParsing(unittest.TestCase):
                 "on:\n  pull_request_target:\n    types: [opened]\n"
             )
         )
+        self.assertFalse(is_pull_request_workflow("on: pull_request_target\n"))
+        self.assertFalse(is_pull_request_workflow("on: [pull_request_target]\n"))
+        self.assertFalse(is_pull_request_workflow("on: # pull_request\n  push:\n"))
+        self.assertTrue(is_pull_request_workflow("on: pull_request # comment\n"))
+
+    def test_step_name_unescapes_quotes_and_block_scalar_preserves_newlines(self):
+        wf = """\
+name: check - quoted
+on: [pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Run \\"fast\\" check"
+        run: |
+          echo first
+
+          echo second
+"""
+        steps = parse_steps(wf)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0].name, 'Run "fast" check')
+        self.assertIn("\n\n", steps[0].run)
+        self.assertEqual(unquote_scalar("'don''t'"), "don't")
+        lines = ["        run: |", "          line 1", "", "          line 2", "      - name: next"]
+        body, next_idx = read_block_scalar(lines, 0, 7, join_with="\n", strip_lines=False)
+        self.assertEqual(body, "          line 1\n\n          line 2")
+        self.assertEqual(next_idx, 4)
 
 
 class EntryValidation(unittest.TestCase):

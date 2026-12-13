@@ -27,6 +27,14 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from workflow_yaml import (
+    extract_on_block,
+    has_pull_request_trigger,
+    is_block_scalar,
+    read_block_scalar,
+    unquote_scalar,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WF_DIR = Path(".github") / "workflows"
 DOC = Path("docs") / "reusables.md"
@@ -44,7 +52,6 @@ CALL_RE = re.compile(
 )
 TEST_GLOBS = ("*_test.py", "*.test.js")
 NAME_RE = re.compile(r"^name:\s*(.*)$")
-BLOCK_RE = re.compile(r"^[|>][+-]?\s*$")
 
 # Non-ASCII that appears in workflow text, spelled in ASCII for the page.
 # Anything else non-ASCII is an error, so the page stays ASCII.
@@ -91,32 +98,33 @@ def to_ascii(text: str, where: str) -> str:
 
 def scalar(raw: str) -> str:
     """A one-line YAML scalar as a reader means it."""
-    text = raw.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        inner = text[1:-1]
-        return inner.replace('\\"', '"') if text[0] == '"' else inner.replace("''", "'")
-    # An unquoted scalar may carry a trailing comment.
-    return re.sub(r"\s+#.*$", "", text)
+    return unquote_scalar(raw)
 
 
 def workflow_call_block(lines: list[str]) -> list[str] | None:
     """The lines under `on:` -> `workflow_call:`, or None if it has none."""
-    try:
-        on = next(i for i, ln in enumerate(lines) if re.match(r"^on:\s*(#.*)?$", ln))
-    except StopIteration:
+    on_block = extract_on_block(lines)
+    if on_block is None:
         return None
-    end = next(
-        (i for i in range(on + 1, len(lines)) if lines[i].strip() and not lines[i][:1].isspace()
-         and not lines[i].startswith("#")),
-        len(lines),
+    inline, block = on_block
+    if re.sub(r"#.*$", "", inline).strip():
+        return None
+    return _extract_workflow_call(block)
+
+
+def _extract_workflow_call(block: list[str]) -> list[str] | None:
+    start = next(
+        (i for i, ln in enumerate(block) if re.match(r"^ {2}workflow_call:\s*(#.*)?$", ln)),
+        None,
     )
-    block = lines[on + 1 : end]
-    try:
-        start = next(i for i, ln in enumerate(block) if re.match(r"^ {2}workflow_call:\s*(#.*)?$", ln))
-    except StopIteration:
+    if start is None:
         return None
     stop = next(
-        (i for i in range(start + 1, len(block)) if re.match(r"^ {2}\S", block[i]) and not block[i].strip().startswith("#")),
+        (
+            i
+            for i in range(start + 1, len(block))
+            if re.match(r"^ {2}\S", block[i]) and not block[i].strip().startswith("#")
+        ),
         len(block),
     )
     return block[start + 1 : stop]
@@ -161,39 +169,31 @@ def _read_field(block: list[str], i: int, key: str, raw: str, entry: dict[str, s
     """Store one field into `entry`; return the index of its last line."""
     if key not in FIELDS:
         raise ParseError(f"{where}: unknown field {key!r}")
-    if not BLOCK_RE.match(raw.strip()):
+    if not is_block_scalar(raw):
         entry[key] = scalar(raw)
         return i
-    body = []
-    while i + 1 < len(block) and (not block[i + 1].strip() or block[i + 1].startswith(" " * 10)):
-        i += 1
-        body.append(block[i].strip())
-    entry[key] = " ".join(part for part in body if part)
-    return i
+    text, next_index = read_block_scalar(block, i, 10, join_with=" ", strip_lines=True)
+    entry[key] = text
+    return next_index - 1
 
 
 def is_pull_request_workflow(lines: list[str]) -> bool:
-    try:
-        on = next(i for i, ln in enumerate(lines) if re.match(r"^on:", ln))
-    except StopIteration:
-        return False
-    if "pull_request" in re.split(r"[\s,\[\]]+", lines[on][3:]):
-        return True
-    for line in lines[on + 1 :]:
-        if line.strip() and not line[:1].isspace() and not line.startswith("#"):
-            return False
-        if re.match(r"^ {2}pull_request:", line):
-            return True
-    return False
+    return has_pull_request_trigger(lines)
 
 
-def load(root: Path) -> list[Reusable]:
-    texts = {p.name: p.read_text() for p in sorted((root / WF_DIR).glob("*.yml"))}
-    calls = {
+def _load_workflow_texts(root: Path) -> dict[str, str]:
+    return {p.name: p.read_text() for p in sorted((root / WF_DIR).glob("*.yml"))}
+
+
+def _extract_calls(texts: dict[str, str]) -> dict[str, list[str]]:
+    return {
         name: sorted({m.group(1) for ln in text.splitlines() if (m := CALL_RE.match(ln))})
         for name, text in texts.items()
     }
-    reusables = []
+
+
+def _parse_reusables(texts: dict[str, str]) -> list[Reusable]:
+    reusables: list[Reusable] = []
     for name, text in texts.items():
         lines = text.splitlines()
         block = workflow_call_block(lines)
@@ -202,18 +202,38 @@ def load(root: Path) -> list[Reusable]:
         where = (WF_DIR / name).as_posix()
         title = next((scalar(m.group(1)) for ln in lines if (m := NAME_RE.match(ln))), name)
         reusables.append(Reusable(where, to_ascii(title, where), parse_sections(block, where)))
-    pr_workflows = [n for n, t in texts.items() if is_pull_request_workflow(t.splitlines())]
+    return reusables
+
+
+def _load_test_texts(root: Path) -> dict[str, str]:
     scripts = root / ".github" / "scripts"
-    tests = {
+    return {
         p.relative_to(root).as_posix(): p.read_text()
         for pattern in TEST_GLOBS
         for p in sorted(scripts.rglob(pattern))
         if "fixtures" not in p.relative_to(scripts).parts
     }
+
+
+def _attach_coverage(
+    reusables: list[Reusable],
+    texts: dict[str, str],
+    calls: dict[str, list[str]],
+    tests: dict[str, str],
+) -> None:
+    pr_workflows = [n for n, t in texts.items() if is_pull_request_workflow(t.splitlines())]
     for reusable in reusables:
         target = Path(reusable.path).name
         reusable.exercised_by = sorted(w for w in pr_workflows if target in reachable(w, calls))
         reusable.tested_by = sorted(t for t, text in tests.items() if target in text)
+
+
+def load(root: Path) -> list[Reusable]:
+    texts = _load_workflow_texts(root)
+    calls = _extract_calls(texts)
+    reusables = _parse_reusables(texts)
+    tests = _load_test_texts(root)
+    _attach_coverage(reusables, texts, calls, tests)
     return reusables
 
 

@@ -271,3 +271,41 @@ test("the prove job's comment says what credential it holds", () => {
   assert.doesNotMatch(prove, /No secret is passed/);
   assert.match(prove, /only the workflow token/);
 });
+
+test("commandShape validates gh, curl, DNS flags and keeps refusal messages exact", () => {
+  for (const cmd of [
+    "gh api --method GET repos/o/r/issues",
+    "gh api --method=GET repos/o/r/issues",
+    "gh api -XGET repos/o/r/issues",
+    "curl --silent --show-error --fail --location --head --compressed --connect-timeout 5 -m 10 https://example.com/ok",
+    "nslookup example.com",
+    "host example.com",
+  ]) {
+    assert.ok(E.commandShape(cmd).ok, cmd);
+  }
+
+  const cases = [
+    ["gh api --method POST repos/o/r/issues", "gh api with a method other than GET"],
+    ["gh api --method=DELETE repos/o/r/issues", "gh api with a method other than GET"],
+    ["gh api -XPUT repos/o/r/issues", "gh api with a method other than GET"],
+    ["gh api --field title=x repos/o/r/issues", "gh api with a request body"],
+    ["gh api --raw-field title=x repos/o/r/issues", "gh api with a request body"],
+    ["gh api --input body.json repos/o/r/issues", "gh api with a request body"],
+    ["gh api -fbody=1 repos/o/r/issues", "gh api with a request body"],
+    ["gh api graphql", "gh api graphql"],
+    ["curl -m nope https://example.com/", "curl -m needs a number"],
+    ["curl -fsS https://example.com/a https://example.com/b", "curl takes exactly one http(s) URL"],
+    ["curl -fsS", "curl takes exactly one http(s) URL"],
+    ["curl -fsX https://example.com/", "curl flag -fsX is not read-only"],
+    ["curl ftp://example.com/", "curl argument ftp://example.com/ is not allowed"],
+    ["dig -k /tmp/key example.com", "dig may not read files"],
+    ["host -f /tmp/hosts", "host may not read files"],
+    ["nslookup -k /tmp/key", "nslookup may not read files"],
+    ["gh api 'unterminated", "unbalanced quotes"],
+  ];
+  for (const [cmd, expectedWhy] of cases) {
+    const res = E.commandShape(cmd);
+    assert.equal(res.ok, false, cmd);
+    assert.equal(res.why, expectedWhy, cmd);
+  }
+});

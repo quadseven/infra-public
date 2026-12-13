@@ -157,3 +157,45 @@ test("the evidence comment carries the marker, the source and every outcome", ()
   assert.match(text, /Left open: 1 box\(es\) are still open\./);
   assert.doesNotMatch(text, /—/);
 });
+
+test("parseEvidence ignores fenced code blocks and joins wrapped Evidence and Proof lines", () => {
+  const body = [
+    "## Ticket evidence",
+    "",
+    "### Ticket #7",
+    "```markdown",
+    "- [x] Fake box inside fence",
+    "  Evidence: should not be parsed",
+    "```",
+    "- [x] Real box",
+    "  Evidence: line one",
+    "  line two",
+    "- [ ] Pending box",
+    "  Proof: `dig +short",
+    "  example.com`",
+  ].join("\n");
+  const groups = E.parseEvidence(body, REPO);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].number, 7);
+  assert.deepEqual(groups[0].items, [
+    { text: "Real box", ticked: true, evidence: "line one line two", proof: "" },
+    { text: "Pending box", ticked: false, evidence: "", proof: "`dig +short example.com`" },
+  ]);
+});
+
+test("ticketBoxes ignores fenced blocks and bold exempt sections via shared EXEMPT_RE", () => {
+  const body = [
+    "## Acceptance criteria",
+    "",
+    "```",
+    "- [ ] Inside fence",
+    "```",
+    "- [ ] Counted box",
+    "",
+    "**Further notes**",
+    "",
+    "- [ ] Exempt note box",
+  ].join("\n");
+  const boxes = E.ticketBoxes(body.split("\n"));
+  assert.deepEqual(boxes.map((b) => b.first), ["Counted box"]);
+});
