@@ -45,9 +45,9 @@ stranger from the first word, not just the code.
   `your-server.internal`, `<your-domain>`.
 - A real IP address on any network you actually operate — home, cloud, or
   otherwise. Use an RFC 5737 documentation range (`192.0.2.0/24`,
-  `198.51.100.0/24`, `203.0.113.0/24`) or an obviously fictional one
-  (`10.0.0.X` as a *labeled example* is fine; a live address copy-pasted
-  from a real `curl`/`dig`/log output is not).
+  `198.51.100.0/24`, `203.0.113.0/24`). The leak scan fails any
+  private-range address, even a labeled example, and a live address copied
+  from real command or log output is never fine.
 - A real device identifier: a serial number, a MAC address, an IMEI, a
   hardware ID, an account ID, a database GUID tied to a live system.
 - A credential of any kind, live or "already rotated" — a key, a token, a

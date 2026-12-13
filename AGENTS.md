@@ -45,9 +45,9 @@ stranger from the first word, not just the code.
   `your-server.internal`, `<your-domain>`.
 - A real IP address on any network you actually operate — home, cloud, or
   otherwise. Use an RFC 5737 documentation range (`192.0.2.0/24`,
-  `198.51.100.0/24`, `203.0.113.0/24`) or an obviously fictional one
-  (`10.0.0.X` as a *labeled example* is fine; a live address copy-pasted
-  from a real `curl`/`dig`/log output is not).
+  `198.51.100.0/24`, `203.0.113.0/24`). The leak scan fails any
+  private-range address, even a labeled example, and a live address copied
+  from real command or log output is never fine.
 - A real device identifier: a serial number, a MAC address, an IMEI, a
   hardware ID, an account ID, a database GUID tied to a live system.
 - A credential of any kind, live or "already rotated" — a key, a token, a
@@ -296,5 +296,4 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 
 - A `name#N` or `owner/name#N` ref to any other repo in an issue or PR, public repos included: the leak scan fails `[private-issue-ref]` on the issue or PR event (10 runs on 5 items, #184, #218, #229, #235, #246); only the private tracker's bare `infra#N`, listed in `self-leak-scan.yml`, passes, so link a public repo's ticket by its full URL or describe it, and run `python3 .github/scripts/check_private_leaks.py --text-file body.md` before filing or editing.
 - A new function over cyclomatic 15 or cognitive 25 in a guard script: Elder raises `high-complexity` (6 findings on 2 PRs, #224, #227); run Elder's rule set before pushing: `git diff --name-only --diff-filter=AM origin/main -- '*.py' | xargs -r uvx --from 'ruff>=0.16,<0.17' ruff check --isolated --output-format concise --select S,B,ASYNC,C901 --ignore S101,B008,S603,S607 --config 'lint.mccabe.max-complexity = 15'`. It scores cyclomatic only, so split a long nested scanner anyway.
-- A claim in the PR body, a docstring or a workflow comment that no hunk delivers: Elder raises `unsupported-claim` (4 findings on 3 PRs, #224, #227, #241); point each claim at the hunk or test that proves it.
 - A guard that catches a parse error and returns its input unchanged, or a script step with an uncaught API call: Elder raises `silent-exception-swallow` (4 findings on 2 PRs, #218, #224); a guard fails closed on input it cannot parse, with a test for that input.
