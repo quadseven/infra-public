@@ -118,6 +118,27 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
 
     TEMPLATES = ("AGENTS.md", "CLAUDE.md")
     REFUSED = re.compile(r"\bCNPG\b|\bkubernetes\.io/", re.I)
+    SYNC_MARKER = "<!-- repo-specific below -->"
+    TRACKER_REF = re.compile(
+        r"(?<![\w/-])(?!(?:owner/)?name#N\b)"
+        r"(?:[a-z0-9][a-z0-9._-]*/)?"
+        r"[a-z][a-z0-9_]*(?:-[a-z0-9]+)*[a-z0-9]#(?:\d+|N)\b",
+        re.I,
+    )
+    INTERNAL_ADR = re.compile(r"\bADR\s+\d+\b", re.I)
+    ORG_REPO = re.compile(r"\bquadseven/[a-z0-9][a-z0-9._-]*[a-z0-9]\b", re.I)
+    PUBLIC_ORG_REPOS = frozenset(
+        {
+            "quadseven/infra-public",
+            "quadseven/loom",
+            "quadseven/grug",
+        }
+    )
+
+    def _synced_header(self, path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(self.SYNC_MARKER, text, f"missing sync marker in {path.name}")
+        return text.split(self.SYNC_MARKER, 1)[0]
 
     def test_no_template_names_a_cluster_component(self):
         for name in self.TEMPLATES:
@@ -125,6 +146,31 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
             for number, line in enumerate(text.splitlines(), 1):
                 with self.subTest(file=name, line=number):
                     self.assertIsNone(self.REFUSED.search(line), line)
+
+    def test_agents_synced_header_matches_template(self) -> None:
+        template_header = self._synced_header(ROOT / "templates" / "public-repo" / "AGENTS.md")
+        root_header = self._synced_header(ROOT / "AGENTS.md")
+        self.assertEqual(
+            root_header,
+            template_header,
+            "AGENTS.md above the sync marker must match templates/public-repo/AGENTS.md byte-for-byte",
+        )
+
+    def test_synced_agents_has_no_private_tracker_or_repo_refs(self) -> None:
+        targets = (
+            ("templates/public-repo/AGENTS.md", ROOT / "templates" / "public-repo" / "AGENTS.md"),
+            ("AGENTS.md", ROOT / "AGENTS.md"),
+        )
+        for label, path in targets:
+            header = self._synced_header(path)
+            for number, line in enumerate(header.splitlines(), 1):
+                with self.subTest(file=label, line=number):
+                    self.assertIsNone(self.TRACKER_REF.search(line), f"tracker ref: {line}")
+                    self.assertIsNone(self.INTERNAL_ADR.search(line), f"internal ADR ref: {line}")
+                    unexpected = [
+                        repo for repo in self.ORG_REPO.findall(line) if repo.lower() not in self.PUBLIC_ORG_REPOS
+                    ]
+                    self.assertEqual(unexpected, [], f"unexpected org repo ref: {line}")
 
 
 class PublicRepositoryScopeTest(unittest.TestCase):
