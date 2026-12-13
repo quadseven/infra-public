@@ -102,11 +102,11 @@ async def _echo_parse(payload: dict) -> dict:
 
 @pytest.mark.parametrize("value", ["1", "true", "True", " TRUE ", "yes", "on"])
 def test_build_channel_enabled_for_every_truthy_spelling(monkeypatch, value):
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", value)
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
-    channel = build_result_channel_from_env("MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver)
+    monkeypatch.setenv("APP_CAVE_ENABLED", value)
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    channel = build_result_channel_from_env("APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver)
     assert channel is not None
-    assert channel.persona == "meal-gen"
+    assert channel.persona == "demo-persona"
     assert channel.results_queue_url == "https://q/results.fifo"
     assert channel.get_s3 is None
 
@@ -114,31 +114,31 @@ def test_build_channel_enabled_for_every_truthy_spelling(monkeypatch, value):
 @pytest.mark.parametrize("value", [None, "0", "false", "off", "no", "garbage", "", "   "])
 def test_build_channel_none_for_every_falsy_or_garbage_spelling(monkeypatch, value):
     if value is None:
-        monkeypatch.delenv("MACCHINA_CAVE_ENABLED", raising=False)
+        monkeypatch.delenv("APP_CAVE_ENABLED", raising=False)
     else:
-        monkeypatch.setenv("MACCHINA_CAVE_ENABLED", value)
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
-    assert build_result_channel_from_env("MACCHINA", persona="meal-gen") is None
+        monkeypatch.setenv("APP_CAVE_ENABLED", value)
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    assert build_result_channel_from_env("APP", persona="demo-persona") is None
 
 
 def test_build_channel_none_when_queue_url_missing(monkeypatch):
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.delenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", raising=False)
-    assert build_result_channel_from_env("MACCHINA", persona="meal-gen") is None
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.delenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", raising=False)
+    assert build_result_channel_from_env("APP", persona="demo-persona") is None
 
 
 def test_build_channel_none_when_queue_url_blank(monkeypatch):
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "   ")
-    assert build_result_channel_from_env("MACCHINA", persona="meal-gen") is None
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "   ")
+    assert build_result_channel_from_env("APP", persona="demo-persona") is None
 
 
 def test_garbage_enabled_value_warns_but_disables(monkeypatch, caplog):
 
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "treu")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("APP_CAVE_ENABLED", "treu")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
     with caplog.at_level(logging.WARNING):
-        channel = build_result_channel_from_env("MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver)
+        channel = build_result_channel_from_env("APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver)
     assert channel is None
     assert any("not a recognized boolean" in r.message for r in caplog.records)
 
@@ -146,10 +146,10 @@ def test_garbage_enabled_value_warns_but_disables(monkeypatch, caplog):
 @pytest.mark.parametrize("falsy", ["0", "false", "no", "off"])
 def test_explicit_falsy_disables_silently(monkeypatch, caplog, falsy):
 
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", falsy)
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("APP_CAVE_ENABLED", falsy)
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
     with caplog.at_level(logging.WARNING):
-        channel = build_result_channel_from_env("MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver)
+        channel = build_result_channel_from_env("APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver)
     assert channel is None
     assert not caplog.records
 
@@ -157,8 +157,8 @@ def test_explicit_falsy_disables_silently(monkeypatch, caplog, falsy):
 def test_enabled_without_boto3_or_factory_raises_actionable_import_error(monkeypatch):
     import builtins
 
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
     real_import = builtins.__import__
 
     def _no_boto3(name, *a, **kw):
@@ -168,42 +168,44 @@ def test_enabled_without_boto3_or_factory_raises_actionable_import_error(monkeyp
 
     monkeypatch.setattr(builtins, "__import__", _no_boto3)
     with pytest.raises(ImportError, match="install boto3 or"):
-        build_result_channel_from_env("MACCHINA", persona="meal-gen")
+        build_result_channel_from_env("APP", persona="demo-persona")
 
 
-def test_coach_prefix_env_vars_are_independent_of_meal_gen_prefix(monkeypatch):
-    monkeypatch.setenv("MACCHINA_COACH_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_COACH_RESULTS_QUEUE_URL", "https://q/coach-results.fifo")
-    monkeypatch.delenv("MACCHINA_CAVE_ENABLED", raising=False)
-    monkeypatch.delenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", raising=False)
+def test_secondary_prefix_env_vars_are_independent_of_primary_prefix(monkeypatch):
+    monkeypatch.setenv("APP_SECONDARY_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_SECONDARY_RESULTS_QUEUE_URL", "https://q/secondary-results.fifo")
+    monkeypatch.delenv("APP_CAVE_ENABLED", raising=False)
+    monkeypatch.delenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", raising=False)
 
-    coach = build_result_channel_from_env("MACCHINA_COACH", persona="coach", sqs_factory=_FakeSQSReceiver)
-    meal = build_result_channel_from_env("MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver)
+    secondary = build_result_channel_from_env(
+        "APP_SECONDARY", persona="secondary-persona", sqs_factory=_FakeSQSReceiver
+    )
+    primary = build_result_channel_from_env("APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver)
 
-    assert coach is not None
-    assert coach.persona == "coach"
-    assert coach.results_queue_url == "https://q/coach-results.fifo"
-    assert meal is None
+    assert secondary is not None
+    assert secondary.persona == "secondary-persona"
+    assert secondary.results_queue_url == "https://q/secondary-results.fifo"
+    assert primary is None
 
 
 def test_throwaway_third_persona_needs_no_new_plumbing(monkeypatch):
     # A hypothetical future persona: only a prefix + persona string, no new
     # code -- proves the abstraction generalizes past today's personas.
-    monkeypatch.setenv("SLEEP_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_SLEEP_RESULTS_QUEUE_URL", "https://q/sleep-results.fifo")
-    channel = build_result_channel_from_env("SLEEP", persona="sleep", sqs_factory=_FakeSQSReceiver)
+    monkeypatch.setenv("THIRD_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_THIRD_RESULTS_QUEUE_URL", "https://q/third-results.fifo")
+    channel = build_result_channel_from_env("THIRD", persona="third-persona", sqs_factory=_FakeSQSReceiver)
     assert channel is not None
-    assert channel.persona == "sleep"
+    assert channel.persona == "third-persona"
 
 
 def test_build_channel_wires_s3_getter_only_when_bucket_configured(monkeypatch):
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_PAYLOAD_BUCKET", "macchina-cave-payloads")
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("SPARK_CAVE_APP_PAYLOAD_BUCKET", "example-cave-payloads")
 
     class _FakeS3:
         def get_object(self, *, Bucket, Key):
-            assert Bucket == "macchina-cave-payloads"
+            assert Bucket == "example-cave-payloads"
             assert Key == "k1"
 
             class _Body:
@@ -213,14 +215,14 @@ def test_build_channel_wires_s3_getter_only_when_bucket_configured(monkeypatch):
             return {"Body": _Body()}
 
     channel = build_result_channel_from_env(
-        "MACCHINA",
-        persona="meal-gen",
+        "APP",
+        persona="demo-persona",
         sqs_factory=_FakeSQSReceiver,
         s3_factory=_FakeS3,
     )
     assert channel is not None
     assert channel.get_s3 is not None
-    assert channel.get_s3({"bucket": "macchina-cave-payloads", "key": "k1"}) == json.dumps(
+    assert channel.get_s3({"bucket": "example-cave-payloads", "key": "k1"}) == json.dumps(
         {"hydrated": True}
     ).encode("utf-8")
 
@@ -408,9 +410,9 @@ async def test_non_matching_message_with_no_sent_timestamp_is_left_alone():
 
 
 def test_build_channel_s3_getter_rejects_foreign_bucket(monkeypatch):
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_PAYLOAD_BUCKET", "macchina-cave-payloads")
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("SPARK_CAVE_APP_PAYLOAD_BUCKET", "example-cave-payloads")
 
     class _FakeS3:
         calls = 0
@@ -420,7 +422,7 @@ def test_build_channel_s3_getter_rejects_foreign_bucket(monkeypatch):
             raise AssertionError("must never be called for a foreign bucket")
 
     channel = build_result_channel_from_env(
-        "MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver, s3_factory=_FakeS3
+        "APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver, s3_factory=_FakeS3
     )
     assert channel is not None and channel.get_s3 is not None
     with pytest.raises(ValueError, match="configured for"):
@@ -444,9 +446,9 @@ def test_build_channel_s3_getter_rejects_foreign_bucket(monkeypatch):
     ],
 )
 def test_build_channel_s3_getter_rejects_malformed_keys(monkeypatch, bad_key):
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_PAYLOAD_BUCKET", "macchina-cave-payloads")
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("SPARK_CAVE_APP_PAYLOAD_BUCKET", "example-cave-payloads")
 
     class _FakeS3:
         calls = 0
@@ -456,11 +458,11 @@ def test_build_channel_s3_getter_rejects_malformed_keys(monkeypatch, bad_key):
             raise AssertionError("must never be called for a malformed key")
 
     channel = build_result_channel_from_env(
-        "MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver, s3_factory=_FakeS3
+        "APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver, s3_factory=_FakeS3
     )
     assert channel is not None and channel.get_s3 is not None
     with pytest.raises(ValueError, match="allowlist") as exc_info:
-        channel.get_s3({"bucket": "macchina-cave-payloads", "key": bad_key})
+        channel.get_s3({"bucket": "example-cave-payloads", "key": bad_key})
     # the raw key never appears in the exception (it would reach logs)
     if isinstance(bad_key, str) and bad_key:
         assert bad_key not in str(exc_info.value)
@@ -470,9 +472,9 @@ def test_build_channel_s3_getter_rejects_malformed_keys(monkeypatch, bad_key):
 def test_build_channel_s3_missing_boto3_raises_actionable_error(monkeypatch):
     import builtins
 
-    monkeypatch.setenv("MACCHINA_CAVE_ENABLED", "1")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_RESULTS_QUEUE_URL", "https://q/results.fifo")
-    monkeypatch.setenv("SPARK_CAVE_MACCHINA_PAYLOAD_BUCKET", "macchina-cave-payloads")
+    monkeypatch.setenv("APP_CAVE_ENABLED", "1")
+    monkeypatch.setenv("SPARK_CAVE_APP_RESULTS_QUEUE_URL", "https://q/results.fifo")
+    monkeypatch.setenv("SPARK_CAVE_APP_PAYLOAD_BUCKET", "example-cave-payloads")
     real_import = builtins.__import__
 
     def _no_boto3(name, *a, **kw):
@@ -482,7 +484,7 @@ def test_build_channel_s3_missing_boto3_raises_actionable_error(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", _no_boto3)
     with pytest.raises(ImportError, match="install boto3 or"):
-        build_result_channel_from_env("MACCHINA", persona="meal-gen", sqs_factory=_FakeSQSReceiver)
+        build_result_channel_from_env("APP", persona="demo-persona", sqs_factory=_FakeSQSReceiver)
 
 
 # ---- S3 spillover unwrap -----------------------------------------------------
@@ -590,21 +592,21 @@ async def test_throwaway_persona_enqueue_then_drain_round_trip_via_shared_module
             self.sent.append(kw)
 
     enqueue_sqs = _FakeEnqueueSQS()
-    lane = CaveLane(sqs=enqueue_sqs, jobs_queue_url="https://q/sleep-jobs.fifo", persona="sleep")
+    lane = CaveLane(sqs=enqueue_sqs, jobs_queue_url="https://q/third-jobs.fifo", persona="third-persona")
     job = await enqueue(lane, principal_id="u1", request_id="req-1", payload={"hours": 8})
-    assert job.dedup_key == "sleep:u1:req-1"
+    assert job.dedup_key == "third-persona:u1:req-1"
 
     # Simulate the on-prem connector publishing a result for that request.
     results_sqs = _FakeSQSReceiver()
-    results_sqs.add(_result("req-1", persona="sleep", result={"hours": 8, "quality": "good"}))
+    results_sqs.add(_result("req-1", persona="third-persona", result={"hours": 8, "quality": "good"}))
     channel = CaveResultChannel(
-        sqs=results_sqs, results_queue_url="https://q/sleep-results.fifo", persona="sleep"
+        sqs=results_sqs, results_queue_url="https://q/third-results.fifo", persona="third-persona"
     )
 
-    async def parse_sleep_result(payload: dict) -> str:
+    async def parse_third_result(payload: dict) -> str:
         return f"slept {payload['hours']}h, quality={payload['quality']}"
 
-    outcome = await fetch_result_for(channel, request_id="req-1", parse=parse_sleep_result)
+    outcome = await fetch_result_for(channel, request_id="req-1", parse=parse_third_result)
 
     assert outcome == CaveOutcome(status="ready", parsed="slept 8h, quality=good")
     assert results_sqs.remaining_bodies == []

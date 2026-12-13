@@ -15,14 +15,14 @@ exactly ONE template keyed on a single token, passed here as `prefix`:
     <PREFIX>_CAVE_ENABLED
     SPARK_CAVE_<PREFIX>_JOBS_QUEUE_URL
 
-(e.g. prefix "MACCHINA" -> MACCHINA_CAVE_ENABLED +
-SPARK_CAVE_MACCHINA_JOBS_QUEUE_URL; prefix "MACCHINA_COACH" ->
-MACCHINA_COACH_CAVE_ENABLED + SPARK_CAVE_MACCHINA_COACH_JOBS_QUEUE_URL).
+(e.g. prefix "APP" -> APP_CAVE_ENABLED +
+SPARK_CAVE_APP_JOBS_QUEUE_URL; prefix "APP_SECONDARY" ->
+APP_SECONDARY_CAVE_ENABLED + SPARK_CAVE_APP_SECONDARY_JOBS_QUEUE_URL).
 `build_lane_from_env` derives both names from the single `prefix`, preserving
-the live consumers' names byte-for-byte. A naive shared-prefix reading
+consumers' names byte-for-byte. A naive shared-prefix reading
 ("<PREFIX>_ENABLED" / "<PREFIX>_JOBS_QUEUE_URL") would produce
-`MACCHINA_CAVE_JOBS_QUEUE_URL`, which matches no live consumer -- this module
-encodes the naming actually read from the consumers.
+`APP_CAVE_JOBS_QUEUE_URL`, which matches no consumer -- this module
+encodes the naming actually read from consumers.
 """
 
 from __future__ import annotations
@@ -64,8 +64,8 @@ def build_lane_from_env(
     `SPARK_CAVE_<prefix>_JOBS_QUEUE_URL` is present -- see the module
     docstring for why the two vars don't share one literal prefix. Either
     missing -> None, preserving today's honest-empty/honest-disabled
-    behaviour: `cave_tail.build_cave_from_env` / `coach_cave_tail.build_cave_from_env`
-    both return None the same way, for the same reason. `sqs_factory` is
+    behaviour: consumer startup builders return None the same way, for the
+    same reason. `sqs_factory` is
     injectable for tests; defaults to a real boto3 SQS client built lazily so
     importing this module needs no AWS. The package declares no runtime
     dependencies, so if a lane is enabled without an injected factory and
@@ -107,8 +107,7 @@ async def enqueue(
     (`persona:principal_id:request_id`). Returns the `FallbackJob` that was
     sent, unchanged from the synchronous call.
 
-    This is exactly what `cave_tail.enqueue_meal_job` and
-    `coach_cave_tail.enqueue_coach_job` already do today (generate a
+    This is what per-persona consumer helpers already do (generate a
     request_id, build a persona payload, call `spark_cave.enqueue.enqueue` via
     `asyncio.to_thread`) -- generalized over persona/env-prefix instead of
     each hardcoding one. Request_id generation and payload encoding stay the

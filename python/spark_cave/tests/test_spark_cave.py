@@ -32,7 +32,7 @@ class _FakeSQS:
 
 
 def _job() -> FallbackJob:
-    return FallbackJob(SCHEMA_VERSION, "meal-gen", "u1", "r1", PayloadRef("inline", {"a": 1}, None))
+    return FallbackJob(SCHEMA_VERSION, "demo-persona", "u1", "r1", PayloadRef("inline", {"a": 1}, None))
 
 
 def test_job_round_trips_inline_payload():
@@ -53,18 +53,18 @@ def test_job_round_trips_s3_payload():
 
 
 def test_dedup_key_is_persona_principal_request():
-    assert _job().dedup_key == "meal-gen:u1:r1"
+    assert _job().dedup_key == "demo-persona:u1:r1"
 
 
 def test_result_round_trips():
-    r = FallbackResult(SCHEMA_VERSION, "meal-gen", "u1", "r1", True, {"proposals": []}, None)
+    r = FallbackResult(SCHEMA_VERSION, "demo-persona", "u1", "r1", True, {"proposals": []}, None)
     assert FallbackResult.from_json(r.to_json()) == r
 
 
 def test_handle_result_dispatches_to_the_right_persona():
     seen: list[str] = []
-    r = FallbackResult(SCHEMA_VERSION, "meal-gen", "u1", "r1", True, {"x": 1}, None)
-    ran = handle_result(r.to_json(), handlers={"meal-gen": lambda res: seen.append(res.request_id)})
+    r = FallbackResult(SCHEMA_VERSION, "demo-persona", "u1", "r1", True, {"x": 1}, None)
+    ran = handle_result(r.to_json(), handlers={"demo-persona": lambda res: seen.append(res.request_id)})
     assert ran is True and seen == ["r1"]
 
 
@@ -81,8 +81,8 @@ def test_handle_result_swallows_handler_exception():
     def boom(_res):
         raise RuntimeError("downstream blew up")
 
-    r = FallbackResult(SCHEMA_VERSION, "meal-gen", "u", "r", False, None, "err")
-    assert handle_result(r.to_json(), handlers={"meal-gen": boom}) is False
+    r = FallbackResult(SCHEMA_VERSION, "demo-persona", "u", "r", False, None, "err")
+    assert handle_result(r.to_json(), handlers={"demo-persona": boom}) is False
 
 
 # ---- packing (inline vs S3 spillover) --------------------------------------
@@ -134,7 +134,7 @@ def test_enqueue_sends_to_fifo_with_group_and_dedup():
     job = enqueue(
         sqs=sqs,
         queue_url="Q",
-        persona="meal-gen",
+        persona="demo-persona",
         principal_id="u1",
         request_id="r1",
         payload={"prompt": "hi"},
@@ -142,10 +142,10 @@ def test_enqueue_sends_to_fifo_with_group_and_dedup():
     assert len(sqs.sent) == 1
     msg = sqs.sent[0]
     assert msg["QueueUrl"] == "Q"
-    assert msg["MessageGroupId"] == "meal-gen:u1"
-    assert msg["MessageDeduplicationId"] == "meal-gen:u1:r1"
+    assert msg["MessageGroupId"] == "demo-persona:u1"
+    assert msg["MessageDeduplicationId"] == "demo-persona:u1:r1"
     body = FallbackJob.from_json(msg["MessageBody"])
-    assert body.persona == "meal-gen" and body.payload.inline == {"prompt": "hi"}
+    assert body.persona == "demo-persona" and body.payload.inline == {"prompt": "hi"}
     assert job.request_id == "r1"
 
 
@@ -155,7 +155,7 @@ def test_enqueue_large_payload_spills_to_s3():
     enqueue(
         sqs=sqs,
         queue_url="Q",
-        persona="meal-gen",
+        persona="demo-persona",
         principal_id="u",
         request_id="r",
         payload={"big": "y" * 1000},
