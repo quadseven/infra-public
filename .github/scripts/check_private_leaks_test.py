@@ -44,6 +44,7 @@ from check_private_leaks import (
     load_ssm_deny_list,
     parse_deny_list,
     repo_ref_pattern,
+    repo_url_pattern,
     scan,
 )
 
@@ -249,6 +250,74 @@ class CrossRepoRefs(unittest.TestCase):
     def test_allow_list_is_regex_escaped(self):
         # A repo name is spliced into a regex; a dot in it must stay literal.
         pattern = repo_ref_pattern(["my.repo"])
+        self.assertIn(r"my\.repo", pattern)
+
+
+class RepoUrls(unittest.TestCase):
+    """The URL form of the cross-repo leak: a link into another repo of this
+    org. The `owner/repo#<n>` shorthand was already covered; a bare link to
+    the same ticket slipped past every pattern until 2026-12-13."""
+
+    def test_own_repo_url_is_clean(self):
+        self.assertEqual(hits("https://github.com/quadseven/infra-public/issues/1"), [])
+
+    def test_own_repo_url_at_sentence_end_is_clean(self):
+        # A sentence period ends the name: the exemption boundary includes it.
+        self.assertEqual(hits("Cloned from https://github.com/quadseven/infra-public."), [])
+
+    def test_own_repo_clone_url_with_git_suffix_is_clean(self):
+        self.assertEqual(hits("git clone https://github.com/quadseven/infra-public.git"), [])
+
+    def test_other_repo_url_is_caught(self):
+        self.assertIn(
+            "private-repo-url",
+            hits("answer at https://github.com/quadseven/someplace/pull/5")[0],  # leak-guard-allow: fixture
+        )
+
+    def test_other_repo_bare_url_is_caught(self):
+        self.assertIn(
+            "private-repo-url",
+            hits("see https://github.com/quadseven/someplace")[0],  # leak-guard-allow: fixture
+        )
+
+    def test_url_with_comment_anchor_is_caught(self):
+        self.assertIn(
+            "private-repo-url",
+            hits("evidence: https://github.com/quadseven/someplace/pull/5#issuecomment-1")[0],  # leak-guard-allow: fixture
+        )
+
+    def test_other_owner_url_is_clean(self):
+        # Only this org's owner is polled; links into other people's repos
+        # are ordinary public context.
+        self.assertEqual(hits("upstream: https://github.com/someone/someplace/pull/5"), [])
+
+    def test_exemption_reaches_the_separator(self):
+        # An exemption for one name must not swallow a longer name that
+        # starts with it.
+        rules = build_patterns(["quadseven/infra-public"])
+        self.assertIn(
+            "private-repo-url",
+            hits("https://github.com/quadseven/infra-public-extra/pull/1", rules=rules)[0],  # leak-guard-allow: fixture
+        )
+
+    def test_bare_allow_entry_exempts_the_org_url(self):
+        rules = build_patterns(["infra-public"])
+        self.assertEqual(hits("https://github.com/quadseven/infra-public/pull/1", rules=rules), [])
+        self.assertIn(
+            "private-repo-url",
+            hits("https://github.com/quadseven/someplace/pull/1", rules=rules)[0],  # leak-guard-allow: fixture
+        )
+
+    def test_case_is_never_an_exemption(self):
+        rules = build_patterns(["quadseven/infra-public"])
+        self.assertIn(
+            "private-repo-url",
+            hits("HTTPS://GITHUB.COM/QUADSEVEN/SOMEPLACE/pull/1", rules=rules)[0],  # leak-guard-allow: fixture
+        )
+        self.assertEqual(hits("https://github.com/quadseven/Infra-Public/issues/2", rules=rules), [])
+
+    def test_pattern_escapes_dots_in_allow_entries(self):
+        pattern = repo_url_pattern(["my.repo"])
         self.assertIn(r"my\.repo", pattern)
 
 
