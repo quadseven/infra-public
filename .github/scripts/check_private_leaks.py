@@ -471,7 +471,16 @@ def scan(
     `redact_all` hides shape hits too (full-tree mode; see the module doc).
     """
     hits: list[str] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+    # In diff mode the only line boundary is the \n git prefixes each line at.
+    # str.splitlines() ALSO splits at \v, \f, \x1c-\x1e, \x85, \u2028 and
+    # \u2029 - bytes a `--text` diff of a deleted binary file carries in
+    # bulk. Each split cuts a `-`-prefixed line into a continuation without
+    # its prefix, the continuation is scanned as added content, and raw
+    # binary bytes produce matches wholesale: 1,114 false positives on one
+    # real PR that pruned unused images (2026-12-13). Text mode keeps
+    # splitlines(): there a split point is a line boundary to a reader too,
+    # and no line can lose a diff prefix.
+    for lineno, line in enumerate(text.split("\n") if diff_mode else text.splitlines(), 1):
         if diff_mode:
             if line.startswith(("---", "+++")):
                 continue  # file headers carry paths, not content
@@ -522,21 +531,22 @@ def git_diff(args: list[str]) -> str:
     green. errors="replace" so a file with non-UTF-8 bytes produces a scannable
     diff instead of a decode traceback.
     """
+    # bytes, then decode by hand: text=True also TRANSLATES newlines, turning
+    # a lone \r inside deleted binary content into a line break git never
+    # emitted, and the continuation line after it has no `-` prefix.
     out = subprocess.run(
         ["git", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", *args],
         capture_output=True,
-        text=True,
-        errors="replace",
         check=False,
     )
     if out.returncode != 0:
         print(
             f"FATAL: `git diff -U0 {' '.join(args)}` failed "
-            f"(exit {out.returncode}): {out.stderr.strip()[:300]}",
+            f"(exit {out.returncode}): {out.stderr.decode('utf-8', 'replace').strip()[:300]}",
             file=sys.stderr,
         )
         raise SystemExit(2)
-    return out.stdout
+    return out.stdout.decode("utf-8", errors="replace")
 
 
 BINARY_SNIFF = 8192
@@ -544,14 +554,18 @@ BINARY_SNIFF = 8192
 
 def git_read(args: list[str]) -> str:
     """Run a read-only git command; any failure is fatal, as for git_diff."""
-    out = subprocess.run(["git", *args], capture_output=True, errors="replace", text=True)
+    # bytes, then decode by hand: no newline translation, for the same
+    # reason as git_diff - the `show` patch from here goes to
+    # scan(diff_mode=True).
+    out = subprocess.run(["git", *args], capture_output=True)
     if out.returncode != 0:
         print(
-            f"FATAL: `git {' '.join(args)}` failed: {out.stderr.strip()}",
+            f"FATAL: `git {' '.join(args)}` failed: "
+            f"{out.stderr.decode('utf-8', 'replace').strip()}",
             file=sys.stderr,
         )
         raise SystemExit(2)
-    return out.stdout
+    return out.stdout.decode("utf-8", errors="replace")
 
 
 def commit_list(spec: str) -> list[str]:
@@ -844,7 +858,10 @@ def main() -> int:
     else:
         label = args.text_file or args.diff_file
         try:
-            with open(label, encoding="utf-8", errors="replace") as fh:
+            # newline="" keeps a saved diff's \r bytes raw: a text read would
+            # translate them into line breaks git never emitted, and diff
+            # mode would scan the prefix-less continuations.
+            with open(label, encoding="utf-8", errors="replace", newline="") as fh:
                 text = fh.read()
         except OSError as exc:
             print(f"FATAL: could not read {label}: {exc}", file=sys.stderr)

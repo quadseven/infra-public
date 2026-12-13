@@ -324,6 +324,114 @@ class DiffSemantics(unittest.TestCase):
         self.assertEqual(hits("10.1.2.3  # leak-guard-allow: documented example"), [])
 
 
+    def test_control_char_continuations_of_a_removed_line_are_not_scanned(self):
+        # str.splitlines() splits at \v \f \x1c \x1d \x1e \x85 \u2028
+        # \u2029 and \r, which a `--text` diff of a deleted binary file
+        # carries in bulk. Each split would cut the `-` prefix off a
+        # continuation and scan raw bytes as added content. Diff mode splits
+        # on \n only - the one boundary git prefixes lines at.
+        for ch in ("\x0b", "\x0c", "\x1c", "\x1e", "\x85", "\u2028", "\r"):
+            with self.subTest(char=hex(ord(ch))):
+                line = "-removed\x01" + ch + "junk someplace#12"  # leak-guard-allow: fixture
+                self.assertEqual(hits(line, diff_mode=True), [])
+                self.assertIn(
+                    "private-issue-ref",
+                    hits(line.replace("-", "+", 1), diff_mode=True)[0],  # leak-guard-allow: fixture
+                )
+
+    def test_saved_diff_file_keeps_carriage_returns_raw(self):
+        # `gh pr diff` output saved to a file: a text-mode read would
+        # translate a lone \r into a line break git never emitted.
+        with tempfile.TemporaryDirectory() as tmp:
+            diff = Path(tmp) / "saved.diff"
+            diff.write_bytes(b"-\x89PNG\rX someplace#12\n"  # leak-guard-allow: fixture
+                             b"+a genuinely new 10.1.2.3 line\n")  # leak-guard-allow: fixture
+            # The raw-\r removal line is skipped whole; the `+` line after it
+            # is still scanned, so exactly one hit, on the second line.
+            found = hits(diff.read_bytes().decode("utf-8", "replace"), diff_mode=True)
+            self.assertEqual(len(found), 1, found)
+            self.assertIn("rfc1918-ip", found[0])
+            self.assertIn(":2", found[0])
+
+
+class BinaryDeletion(unittest.TestCase):
+    """End-to-end: a commit that DELETES a binary file, through the real CLI.
+
+    git prefixes a `-` at every \n of the `--text` diff; the bytes between
+    are not text. Before the fix, a stray control byte turned one
+    `-`-prefixed line into a prefix-less continuation that got scanned as
+    added content, and a caller pruning unused images got 1,114 false
+    positives - its leak-scan check red through no fault of the PR.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.repo = Path(cls._tmp.name)
+        cls._git("init", "-q", "-b", "main")
+        # The blob is in the BASE commit: an ADDITION of binary content is
+        # scanned as content by design (its `+` lines keep their prefix), so
+        # adding it inside the range would rightly flag the shapes inside.
+        # Only the deletion is the bug under test.
+        (cls.repo / "clean.md").write_text("start\n")
+        (cls.repo / "art.bin").write_bytes(
+            # A lone \r (universal-newline translation), \x0b \x0c \x85
+            # (str.splitlines extras), and two repo-ref shapes on the
+            # continuations a naive line split would create.
+            b"\x89PNG\r\n\x1a\n"
+            b"junk\x0bsomeplace#12\x0cjunk\rX other-place#7\x85junk\x0cmore\x0c\n"  # leak-guard-allow: fixture
+        )
+        cls._git("add", "-A")
+        cls._git("commit", "-q", "-m", "base")
+        cls.base = cls._git("rev-parse", "HEAD").strip()
+        cls._git("rm", "-q", "art.bin")
+        (cls.repo / "clean.md").write_text("start\nstill clean\n")
+        cls._git("add", "-A")
+        cls._git("commit", "-q", "-m", "remove art")
+        cls.head = cls._git("rev-parse", "HEAD").strip()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    @classmethod
+    def _git(cls, *args: str) -> str:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+        return subprocess.run(["git", "-C", str(cls.repo), *args], check=True,
+                              capture_output=True, text=True, env=env).stdout
+
+    def _cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, str(SCRIPT), *args],
+                              cwd=self.repo, capture_output=True, text=True)
+
+    def test_deleting_a_binary_file_is_clean(self):
+        out = self._cli("--diff", f"{self.base}...{self.head}")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("clean", out.stdout)
+
+    def test_the_same_range_still_catches_a_real_addition(self):
+        # Proves the clean above is the binary being skipped, not the range:
+        # one added leaking line in the same commit flips the exit to 1.
+        (self.repo / "notes.md").write_text("added 10.9.8.7 here\n")  # leak-guard-allow: fixture
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "leak")
+        head2 = self._git("rev-parse", "HEAD").strip()
+        out = self._cli("--diff", f"{self.base}...{head2}")
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn("rfc1918-ip", out.stderr)
+
+    def test_saved_diff_of_the_deletion_is_clean(self):
+        saved = self.repo.parent / "saved.diff"
+        raw = subprocess.run(
+            ["git", "-C", str(self.repo), "diff", "-U0", "--text", "--no-textconv",
+             "--no-ext-diff", f"{self.base}...{self.head}"],
+            capture_output=True, check=True).stdout
+        saved.write_bytes(raw)
+        out = self._cli("--diff-file", str(saved))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+
 class SsmDenyList(unittest.TestCase):
     """Layer 2. Every failure here is fatal by design: a deny-list that does not
     arrive is not 'no extra terms', it is a guard running with the half that
