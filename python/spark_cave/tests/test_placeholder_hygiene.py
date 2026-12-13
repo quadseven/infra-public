@@ -172,45 +172,56 @@ def _check_dict_node(label: str, node: ast.Dict) -> list[str]:
     return violations
 
 
-def _check_call_node(label: str, node: ast.Call) -> list[str]:
+_POSITIONAL_PERSONA_FUNCS = frozenset({"FallbackJob", "FallbackResult", "_read_cave_enable_flag"})
+
+
+def _check_persona_value(label: str, node: ast.AST | None, *, kind: str = "persona") -> list[str]:
+    persona = _str_const(node)
+    if persona is None or persona in ALLOWED_PERSONAS:
+        return []
+    lineno = getattr(node, "lineno", 1)
+    return [f"{label}:{lineno}: unapproved {kind} {persona!r}; use one of {sorted(ALLOWED_PERSONAS)}"]
+
+
+def _check_setenv_bucket(label: str, node: ast.Call) -> list[str]:
+    if len(node.args) < 2:
+        return []
+    env_key = _str_const(node.args[0])
+    env_val = _str_const(node.args[1])
+    if not env_key or not env_key.endswith("_PAYLOAD_BUCKET"):
+        return []
+    if env_val is None or env_val in ALLOWED_BUCKETS:
+        return []
+    return [
+        f"{label}:{node.args[1].lineno}: unapproved S3 bucket {env_val!r}; "
+        f"use one of {sorted(ALLOWED_BUCKETS)}"
+    ]
+
+
+def _check_call_keywords(label: str, keywords: list[ast.keyword]) -> list[str]:
     violations: list[str] = []
-    func_name = _call_name(node.func)
-
-    if func_name == "setenv" and len(node.args) >= 2:
-        env_key = _str_const(node.args[0])
-        env_val = _str_const(node.args[1])
-        if env_key and env_key.endswith("_PAYLOAD_BUCKET") and env_val is not None:
-            if env_val not in ALLOWED_BUCKETS:
-                violations.append(
-                    f"{label}:{node.args[1].lineno}: unapproved S3 bucket {env_val!r}; "
-                    f"use one of {sorted(ALLOWED_BUCKETS)}"
-                )
-
-    for kw in node.keywords:
+    for kw in keywords:
         if kw.arg == "persona":
-            persona = _str_const(kw.value)
-            if persona is not None and persona not in ALLOWED_PERSONAS:
-                violations.append(
-                    f"{label}:{kw.value.lineno}: unapproved persona {persona!r}; "
-                    f"use one of {sorted(ALLOWED_PERSONAS)}"
-                )
+            violations.extend(_check_persona_value(label, kw.value))
         elif kw.arg == "handlers" and isinstance(kw.value, ast.Dict):
             for key_node in kw.value.keys:
-                persona = _str_const(key_node)
-                if persona is not None and persona not in ALLOWED_PERSONAS:
-                    violations.append(
-                        f"{label}:{key_node.lineno}: unapproved handler persona {persona!r}; "
-                        f"use one of {sorted(ALLOWED_PERSONAS)}"
-                    )
+                violations.extend(_check_persona_value(label, key_node, kind="handler persona"))
+    return violations
 
-    if func_name in {"FallbackJob", "FallbackResult", "_read_cave_enable_flag"} and len(node.args) >= 2:
-        persona = _str_const(node.args[1])
-        if persona is not None and persona not in ALLOWED_PERSONAS:
-            violations.append(
-                f"{label}:{node.args[1].lineno}: unapproved persona {persona!r}; "
-                f"use one of {sorted(ALLOWED_PERSONAS)}"
-            )
 
+def _check_positional_persona(label: str, func_name: str, args: list[ast.expr]) -> list[str]:
+    if func_name not in _POSITIONAL_PERSONA_FUNCS or len(args) < 2:
+        return []
+    return _check_persona_value(label, args[1])
+
+
+def _check_call_node(label: str, node: ast.Call) -> list[str]:
+    func_name = _call_name(node.func)
+    violations: list[str] = []
+    if func_name == "setenv":
+        violations.extend(_check_setenv_bucket(label, node))
+    violations.extend(_check_call_keywords(label, node.keywords))
+    violations.extend(_check_positional_persona(label, func_name, node.args))
     return violations
 
 
