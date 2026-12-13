@@ -23,7 +23,7 @@
 // GitHub I/O. The close decision reuses the close-completeness parser, so
 // this closer and the guard cannot disagree about what an open box is.
 
-const { classify } = require("../close-completeness/parse.js");
+const { classify, EXEMPT_RE } = require("../close-completeness/parse.js");
 
 const SECTION = "ticket evidence";
 const MARKER = "<!-- ticket-evidence v1 -->";
@@ -41,7 +41,6 @@ const LINK_RE = new RegExp(
 const REF_RE = new RegExp(REF, "g");
 const TICKET_LINE_RE = new RegExp(String.raw`^(?:#{3,6}\s+)?(?:ticket\s+)?` + REF + String.raw`\b[^\[]*$`, "i");
 const BOX_RE = /^[-*]\s+\[([ xX])\]\s+(.*)$/;
-const EXEMPT_RE = /out of scope|blocked by|reverse-if-wrong|candidate|further notes|notes$/;
 
 /**
  * Whitespace collapsed, case folded, markdown emphasis and code marks dropped,
@@ -89,6 +88,45 @@ function parseLinks(body, repo) {
   return [...found.values()];
 }
 
+function getOrCreateGroup(groups, ticket) {
+  const key = `${ticket.repo.toLowerCase()}#${ticket.number}`;
+  if (!groups.has(key)) groups.set(key, { repo: ticket.repo, number: ticket.number, items: [] });
+  return groups.get(key);
+}
+
+function tryTicketLine(state, line) {
+  const ticket = TICKET_LINE_RE.exec(line);
+  if (!ticket || BOX_RE.test(line)) return false;
+  state.current = { repo: ticket[1] || state.repo, number: Number(ticket[2]) };
+  state.item = null;
+  return true;
+}
+
+function tryBoxLine(state, line) {
+  const box = BOX_RE.exec(line);
+  if (!box) return false;
+  state.item = null;
+  if (!state.current) return true;
+  state.item = { text: box[2].trim(), ticked: box[1] !== " ", evidence: "", proof: "" };
+  getOrCreateGroup(state.groups, state.current).items.push(state.item);
+  return true;
+}
+
+function appendFieldOrContinuation(item, line) {
+  if (!item) return;
+  const field = /^(evidence|proof)\s*:\s*(.*)$/i.exec(line);
+  if (field) {
+    const key = field[1].toLowerCase();
+    item[key] = (item[key] ? item[key] + " " : "") + field[2].trim();
+    return;
+  }
+  if (line && (item.evidence || item.proof)) {
+    // A wrapped evidence or proof line continues the last field.
+    const key = item.proof && !item.evidence ? "proof" : "evidence";
+    item[key] += " " + line;
+  }
+}
+
 /**
  * The `## Ticket evidence` section's groups. A group with no ticket line
  * before it belongs to `fallback` (the ticket an evidence comment sits on).
@@ -99,57 +137,33 @@ function parseLinks(body, repo) {
  * @returns {Array<{repo: string, number: number, items: Array<{text: string, ticked: boolean, evidence: string, proof: string}>}>}
  */
 function parseEvidence(body, repo, fallback) {
-  const groups = new Map();
-  let inSection = false;
-  let inCode = false;
-  let current = fallback ? { repo, number: Number(fallback) } : null;
-  let item = null;
-  const group = (t) => {
-    const key = `${t.repo.toLowerCase()}#${t.number}`;
-    if (!groups.has(key)) groups.set(key, { repo: t.repo, number: t.number, items: [] });
-    return groups.get(key);
+  const state = {
+    groups: new Map(),
+    inSection: false,
+    inCode: false,
+    current: fallback ? { repo, number: Number(fallback) } : null,
+    item: null,
+    repo,
   };
   for (const raw of String(body || "").replace(/\r/g, "").split("\n")) {
     const line = raw.trim();
     if (/^```/.test(line)) {
-      inCode = !inCode;
+      state.inCode = !state.inCode;
       continue;
     }
-    if (inCode) continue;
+    if (state.inCode) continue;
     const heading = /^(#{1,2})\s+(.*)$/.exec(line);
     if (heading) {
-      inSection = norm(heading[2].replace(/[#*_:]/g, "")) === SECTION;
-      item = null;
+      state.inSection = norm(heading[2].replace(/[#*_:]/g, "")) === SECTION;
+      state.item = null;
       continue;
     }
-    if (!inSection) continue;
-    const ticket = TICKET_LINE_RE.exec(line);
-    if (ticket && !BOX_RE.test(line)) {
-      current = { repo: ticket[1] || repo, number: Number(ticket[2]) };
-      item = null;
-      continue;
-    }
-    const box = BOX_RE.exec(line);
-    if (box) {
-      item = null;
-      if (!current) continue;
-      item = { text: box[2].trim(), ticked: box[1] !== " ", evidence: "", proof: "" };
-      group(current).items.push(item);
-      continue;
-    }
-    const field = /^(evidence|proof)\s*:\s*(.*)$/i.exec(line);
-    if (field && item) {
-      const key = field[1].toLowerCase();
-      item[key] = (item[key] ? item[key] + " " : "") + field[2].trim();
-      continue;
-    }
-    if (item && line && (item.evidence || item.proof)) {
-      // A wrapped evidence or proof line continues the last field.
-      const key = item.proof && !item.evidence ? "proof" : "evidence";
-      item[key] += " " + line;
-    }
+    if (!state.inSection) continue;
+    if (tryTicketLine(state, line)) continue;
+    if (tryBoxLine(state, line)) continue;
+    appendFieldOrContinuation(state.item, line);
   }
-  return [...groups.values()];
+  return [...state.groups.values()];
 }
 
 /**
@@ -443,6 +457,70 @@ function splitWords(command) {
   return words;
 }
 
+function checkGhApiMethod(arg, flag, nextArg) {
+  if (flag === "-X" || flag === "--method") {
+    const value = arg.includes("=") ? arg.split("=")[1] : nextArg;
+    if (String(value).toUpperCase() !== "GET") {
+      return { ok: false, why: "gh api with a method other than GET" };
+    }
+  } else if (/^-X./.test(arg) && arg.slice(2).toUpperCase() !== "GET") {
+    return { ok: false, why: "gh api with a method other than GET" };
+  }
+  return null;
+}
+
+function validateGhApiArgs(args) {
+  if (args[1] === "graphql") return { ok: false, why: "gh api graphql" };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const flag = a.split("=")[0];
+    if (GH_API_WRITE.has(flag) || /^-[fF]./.test(a)) {
+      return { ok: false, why: "gh api with a request body" };
+    }
+    const methodErr = checkGhApiMethod(a, flag, args[i + 1]);
+    if (methodErr) return methodErr;
+  }
+  return null;
+}
+
+function validateGhCommand(argv, args) {
+  const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
+  if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
+  if (form[0] === "api") {
+    const err = validateGhApiArgs(args);
+    if (err) return err;
+  }
+  return { ok: true, argv };
+}
+
+function validateCurlCommand(argv, args) {
+  let url = 0;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (CURL_TIMED.has(a)) {
+      if (!/^\d+(\.\d+)?$/.test(args[i + 1] || "")) return { ok: false, why: `curl ${a} needs a number` };
+      i++;
+    } else if (CURL_LONG.has(a)) {
+      continue;
+    } else if (/^-[A-Za-z]+$/.test(a)) {
+      if (![...a.slice(1)].every((ch) => CURL_SHORT.has(ch))) return { ok: false, why: `curl flag ${a} is not read-only` };
+    } else if (/^https?:\/\/[^\s]+$/.test(a)) {
+      url++;
+    } else {
+      return { ok: false, why: `curl argument ${a} is not allowed` };
+    }
+  }
+  if (url !== 1) return { ok: false, why: "curl takes exactly one http(s) URL" };
+  return { ok: true, argv };
+}
+
+function validateDnsCommand(prog, argv, args) {
+  if (args.some((a) => a.startsWith("-f") || a === "-k")) {
+    return { ok: false, why: `${prog} may not read files` };
+  }
+  return { ok: true, argv };
+}
+
 /**
  * Whether a proof command has a read-only shape, and its argv when it does.
  *
@@ -456,49 +534,9 @@ function commandShape(command) {
   const argv = splitWords(text);
   if (!argv || !argv.length) return { ok: false, why: "unbalanced quotes" };
   const [prog, ...args] = argv;
-  if (prog === "gh") {
-    const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
-    if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
-    if (form[0] === "api") {
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i];
-        const flag = a.split("=")[0];
-        if (GH_API_WRITE.has(flag) || /^-[fF]./.test(a)) return { ok: false, why: "gh api with a request body" };
-        if (flag === "-X" || flag === "--method") {
-          const value = a.includes("=") ? a.split("=")[1] : args[i + 1];
-          if (String(value).toUpperCase() !== "GET") return { ok: false, why: "gh api with a method other than GET" };
-        } else if (/^-X./.test(a) && a.slice(2).toUpperCase() !== "GET") {
-          return { ok: false, why: "gh api with a method other than GET" };
-        }
-        if (args[1] === "graphql") return { ok: false, why: "gh api graphql" };
-      }
-    }
-    return { ok: true, argv };
-  }
-  if (prog === "curl") {
-    let url = 0;
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-      if (CURL_TIMED.has(a)) {
-        if (!/^\d+(\.\d+)?$/.test(args[i + 1] || "")) return { ok: false, why: `curl ${a} needs a number` };
-        i++;
-      } else if (CURL_LONG.has(a)) {
-        continue;
-      } else if (/^-[A-Za-z]+$/.test(a)) {
-        if (![...a.slice(1)].every((ch) => CURL_SHORT.has(ch))) return { ok: false, why: `curl flag ${a} is not read-only` };
-      } else if (/^https?:\/\/[^\s]+$/.test(a)) {
-        url++;
-      } else {
-        return { ok: false, why: `curl argument ${a} is not allowed` };
-      }
-    }
-    if (url !== 1) return { ok: false, why: "curl takes exactly one http(s) URL" };
-    return { ok: true, argv };
-  }
-  if (DNS_PROGRAMS.has(prog)) {
-    if (args.some((a) => a.startsWith("-f") || a === "-k")) return { ok: false, why: `${prog} may not read files` };
-    return { ok: true, argv };
-  }
+  if (prog === "gh") return validateGhCommand(argv, args);
+  if (prog === "curl") return validateCurlCommand(argv, args);
+  if (DNS_PROGRAMS.has(prog)) return validateDnsCommand(prog, argv, args);
   return { ok: false, why: `${prog} is not a read-only proof program (gh, curl, dig, nslookup, host)` };
 }
 

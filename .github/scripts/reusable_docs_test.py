@@ -24,12 +24,21 @@ from pathlib import Path
 import reusable_docs
 from reusable_docs import (
     ParseError,
+    is_pull_request_workflow,
     load,
     parse_sections,
     reachable,
     render,
+    scalar,
     to_ascii,
     workflow_call_block,
+)
+from workflow_yaml import (
+    extract_on_block,
+    has_pull_request_trigger,
+    is_block_scalar,
+    read_block_scalar,
+    unquote_scalar,
 )
 
 REUSABLE = """\
@@ -246,6 +255,43 @@ class RepoPage(unittest.TestCase):
             if f"`{Path(r.path).name}`" not in readme
         ]
         self.assertEqual(missing, [])
+
+
+class WorkflowYamlHelpers(unittest.TestCase):
+    def test_unquote_scalar_handles_escaped_quotes_and_trailing_comments(self):
+        self.assertEqual(unquote_scalar('"say \\"hi\\""'), 'say "hi"')
+        self.assertEqual(unquote_scalar("'it''s ok'"), "it's ok")
+        self.assertEqual(unquote_scalar("ubuntu-latest  # default"), "ubuntu-latest")
+        self.assertEqual(scalar('"escaped \\"value\\""'), 'escaped "value"')
+
+    def test_is_block_scalar_and_space_joined_read_block_scalar(self):
+        for token in ("|", "|-", "|+", ">", ">-", "|2", "|- # comment"):
+            with self.subTest(token=token):
+                self.assertTrue(is_block_scalar(token))
+        for token in ("plain", '"|"', "| not a block"):
+            with self.subTest(token=token):
+                self.assertFalse(is_block_scalar(token))
+        lines = [
+            "        description: |",
+            "          first line",
+            "",
+            "          second line",
+            "        required: true",
+        ]
+        text, next_idx = read_block_scalar(lines, 0, 10, join_with=" ", strip_lines=True)
+        self.assertEqual(text, "first line second line")
+        self.assertEqual(next_idx, 4)
+
+    def test_pull_request_trigger_and_on_block_exclusion(self):
+        self.assertTrue(has_pull_request_trigger(["on: pull_request # comment"]))
+        self.assertTrue(has_pull_request_trigger(["on: [push, pull_request]"]))
+        self.assertTrue(is_pull_request_workflow(["on:", "  pull_request:"]))
+        self.assertFalse(has_pull_request_trigger(["on: pull_request_target"]))
+        self.assertFalse(has_pull_request_trigger(["on: [pull_request_target]"]))
+        self.assertFalse(is_pull_request_workflow(["on:", "  pull_request_target:"]))
+        self.assertFalse(has_pull_request_trigger(["on: # pull_request", "  push:"]))
+        self.assertIsNone(extract_on_block(["name: no trigger"]))
+        self.assertIsNone(workflow_call_block(["on: [pull_request]", "jobs: {}"]))
 
 
 if __name__ == "__main__":
