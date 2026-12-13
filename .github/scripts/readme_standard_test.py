@@ -127,5 +127,16 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
                     self.assertIsNone(self.REFUSED.search(line), line)
 
 
+class PublicRepositoryScopeTest(unittest.TestCase):
+    """The public repository holds reusable CI/CD building blocks, not personal assets."""
+
+    def test_no_personal_assets_directory(self) -> None:
+        assets_dir = ROOT / "assets"
+        self.assertFalse(
+            assets_dir.exists(),
+            "Personal dashboard assets must not live under assets/ in this public repository.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
