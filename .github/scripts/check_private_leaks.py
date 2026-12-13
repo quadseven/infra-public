@@ -257,6 +257,55 @@ PERSONAL_RULES: list[tuple[str, re.Pattern[str], str]] = [
 REPO_REF_WHY = "a cross-repo issue reference (may name a private repo)"
 
 
+# The URL form of the same leak: a link into another repo of this org,
+# `https://github.com/<owner>/<repo>/...`. `repo_ref_pattern` sees the
+# `<owner>/<repo>#123` shorthand and never the full URL, and in a real
+# redaction (2026-12-13) the shorthand refs around a link were caught while
+# the full link sailed through - the one form a reader can open directly.
+# Scoped to this org's owner: links to other people's repos are ordinary
+# public context, and only our own owner's repo names can name a private
+# repo of ours.
+ORG_OWNER = "quadseven"
+REPO_URL_WHY = "a URL into another repository of this org (may name a private repo)"
+
+
+def repo_url_pattern(allowed: list[str], owner: str = ORG_OWNER) -> str:
+    """Build the repo-URL regex with `allowed` exempted.
+
+    Matches `https?://[www.]github.com/<owner>/<repo>` plus any path for a
+    `<repo>` no allow entry exempts. An `<owner>/<repo>` entry exempts that
+    repo; a bare entry exempts that name under this org, mirroring
+    `repo_ref_pattern`. The name charset is the same one `repo_ref_pattern`
+    uses, so a dotted name stops its match early - still flagged unless
+    exempt, just named short in the printed match.
+
+    The exemption must reach a `/`, `?`, `#`, `.` or the end of the line: an
+    exemption for one name must not swallow a longer name that starts with
+    it (`infra` vs `infra-public`). The `.` is deliberate - a sentence
+    period right after an allowed repo's URL, and the `.git` on a clone URL,
+    both end the name; the cost is that a private repo whose name extends an
+    allowed name past a dot is only caught in its shorthand form.
+    """
+    forms: set[str] = set()
+    for entry in allowed:
+        if "/" in entry:
+            if entry.split("/", 1)[0] == owner:
+                forms.add(entry.split("/", 1)[1])
+        else:
+            forms.add(entry)
+    exempt = ""
+    if forms:
+        exempt = "(?!(?:%s)(?:[/?#.]|$))" % "|".join(re.escape(f) for f in sorted(forms))
+    return (
+        r"https?://(?:www\.)?github\.com/"
+        + re.escape(owner)
+        + r"/"
+        + exempt
+        + r"(?:[a-z][a-z0-9_]*(?:-[a-z0-9]+)*[a-z0-9])"
+        + r"(?:/[^\s)>\]]*)?"
+    )
+
+
 # GitHub's own rule for an owner and a repo name, so a value that is not one
 # never becomes part of the exemption.
 ACTIONS_REPO_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
@@ -331,6 +380,13 @@ def build_patterns(
             "private-issue-ref",
             re.compile(repo_ref_pattern(allow_repo_refs or []), re.I),
             REPO_REF_WHY,
+        )
+    )
+    rules.append(
+        (
+            "private-repo-url",
+            re.compile(repo_url_pattern(allow_repo_refs or []), re.I),
+            REPO_URL_WHY,
         )
     )
     return rules + PERSONAL_RULES
