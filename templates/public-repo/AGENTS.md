@@ -1,7 +1,7 @@
 # This repository is public
 
-Everything here — code, commit history, issues, pull requests, comments,
-review threads, discussions, releases, wiki pages, GitHub Pages content —
+Everything here, code, commit history, issues, pull requests, comments,
+review threads, discussions, releases, wiki pages, GitHub Pages content,
 is visible to anyone on the internet, forever, including after deletion
 (forks, caches, and search-engine indexes outlive an edit or a delete).
 Treat every write to this repo, in any surface, as something a stranger
@@ -10,7 +10,7 @@ reads the moment you make it.
 This file exists because that got violated repeatedly before it was
 written down. Real personal names, a real home network's addresses, real
 device identifiers, and a live unrotated credential all ended up in public
-issue trackers and public git history — not through carelessness in the
+issue trackers and public git history, not through carelessness in the
 code, but through ordinary conversational writing in issues, PR bodies, and
 code comments, where the discipline that already existed for the shipped
 code was never applied. This file is the fix: the same discipline,
@@ -23,19 +23,19 @@ or a specific credential may appear anywhere in this repository, in any
 form, ever.** Not in code. Not in a code comment. Not in an issue body. Not
 in a PR description. Not in a commit message. Not in a comment reply. Not
 in a test fixture. Not "just this once because it's only in a closed
-issue" — closed does not mean hidden, and neither does deleted.
+issue", closed does not mean hidden, and neither does deleted.
 
 This is broader than "don't commit secrets." A secret scanner catches an
 API key. It does not catch a sentence like *"[a real first name]'s home
-server, reachable at their usual address, needed a restart"* — nothing
+server, reachable at their usual address, needed a restart". Nothing
 there matches a secret
 pattern, and it is exactly the kind of sentence that put a real name, a
-real domain, and a real IP into a public tracker tonight. Write for a
+real domain, and a real IP into a public tracker. Write for a
 stranger from the first word, not just the code.
 
 ### Concretely, never write any of the following into this repo, on any surface
 
-- A real personal name — yours, a collaborator's, anyone's. Refer to
+- A real personal name, yours, a collaborator's, anyone's. Refer to
   people by role ("the maintainer," "the operator," "a reviewer") the same
   way this file does.
 - A real hostname, domain, or subdomain that resolves to a private network
@@ -43,14 +43,14 @@ stranger from the first word, not just the code.
   domain, a work-in-progress product's real URL before it's meant to be
   public). Use a placeholder that is visibly fake: `example.com`,
   `your-server.internal`, `<your-domain>`.
-- A real IP address on any network you actually operate — home, cloud, or
+- A real IP address on any network you actually operate, home, cloud, or
   otherwise. Use an RFC 5737 documentation range (`192.0.2.0/24`,
   `198.51.100.0/24`, `203.0.113.0/24`). The leak scan fails any
   private-range address, even a labeled example, and a live address copied
   from real command or log output is never fine.
 - A real device identifier: a serial number, a MAC address, an IMEI, a
   hardware ID, an account ID, a database GUID tied to a live system.
-- A credential of any kind, live or "already rotated" — a key, a token, a
+- A credential of any kind, live or "already rotated", a key, a token, a
   password, a signing certificate, a webhook URL with a token embedded in
   the path. "It's already been rotated" is not a reason to leave the old
   value visible; redact it anyway, because the *pattern* (which SSM path,
@@ -73,14 +73,14 @@ stranger from the first word, not just the code.
 
 ### If you are migrating or importing content
 
-Content that already exists elsewhere — an issue being moved from a
-private repo, a comment thread being copied in, history being subtree-split
-into a new repo — is not exempt from this rule because it was written
+Content that already exists elsewhere (an issue being moved from a private
+repo, a comment thread being copied in, or history being subtree-split into
+a new repo) is not exempt from this rule because it was written
 before this file existed. **Migration is not a scrub.** Before content
 from anywhere else lands in this repo, on any surface, re-read it against
 every bullet above and rewrite what fails. If a whole issue's substance is
 inseparable from the personal/private detail it's built on, don't migrate
-it — summarize the generic problem it represents instead, or leave it out.
+it, summarize the generic problem it represents instead, or leave it out.
 
 Wholesale-copying a private issue tracker into a public one because it was
 "faster" is exactly how this happened the first time.
@@ -90,19 +90,19 @@ Wholesale-copying a private issue tracker into a public one because it was
 Fix the current tree, then say plainly in your response that older
 issues/PRs/comments/history may still carry it and that this needs a
 human decision, not a silent edit-and-move-on. Do not delete or rewrite
-someone else's public comment without asking first — you may not always
+someone else's public comment without asking first, you may not always
 know why it was worded that way. Editing your own agent-authored content
 to remove a violation is always fine and encouraged.
 
 ## The other half: this repo must be genuinely reusable
 
 A stranger must be able to clone this repository, supply their **own**
-configuration and secrets, and have it work — without reading anything
+configuration and secrets, and have it work, without reading anything
 beyond the README and an example config file to know what to change.
 
 - Every value specific to one deployment (a hostname, an IP, a region, an
   account ID, a device identifier) is a variable, an environment variable,
-  or a config file entry — never a literal baked into source, a workflow
+  or a config file entry, never a literal baked into source, a workflow
   file, or a script.
 - Ship a `.env.example` / `config.example.*` alongside any file that reads
   real config, with every key present and an obviously-placeholder value
@@ -116,7 +116,7 @@ beyond the README and an example config file to know what to change.
   is not.
 - Prefer this repo's own already-public reusable workflows
   (`quadseven/infra-public/...`) over hand-rolled CI where one already
-  exists — they're already written to take config as input rather than
+  exists, they're already written to take config as input rather than
   assume it.
 
 ## Installation-token access checks
@@ -141,7 +141,7 @@ load secrets only into the environment of the process that needs them.
 A pattern-matching scanner catches shapes: an AWS key, a PEM block, a
 32-character hex string. It cannot catch a paragraph of ordinary prose
 that happens to name a real person or describe a real network in plain
-words — which is where nearly everything this file exists to prevent
+words, which is where nearly everything this file exists to prevent
 actually showed up. Scanners still belong in CI as a backstop for the
 shapes they *can* catch; this file is the layer above that, for the judgment
 a scanner doesn't have.
@@ -171,15 +171,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 - Other guards, where a repo calls them: workflow hygiene, size ratchet, CI config freshness, and close completeness, which reopens an issue closed with unticked boxes.
 - Agent Apps cannot push `.github/workflows` changes.
 
-**`grug`.** The bot is `grug-tribe[bot]`, driven by slash commands in a PR comment. Its handle takes no at-sign.
-
-- `Grug - Chief` reads the PR body. It wants `## Why` (5+ words), `## Acceptance criteria` (3+ bullets), `## Out of scope`, `Size: XS|S|M|L`, and `Refs <owner>/<repo>#N` or `Refs #N` to a ticket that is an epic or sits under one. Text in HTML comments does not count. Closing keywords are out: tickets close when their boxes are ticked.
-- A body with an agent marker (such as a session link) from an App author, or a Loom lane footer, gets a neutral Chief: `Hunt Plan skipped`. Neutral passes. A body with no marker gets the full check, so write the full shape every time.
-- `Grug - Elder` reviews the code by LLM. `/grug improve` re-runs it. `/grug recheck` re-runs Chief only. Five pushes in ten minutes pause Elder until `/grug resume`.
-- A degraded or partial review says `Degraded review (<reason>): not a verdict`. It is not a pass, whether it concludes failure or neutral. Run `/grug improve` once the backend recovers.
-- `Grug - Guard` scans for security problems and is advisory unless the repo turns on blocking. Haunt, once called Sentinel, comments when a PR closes over an unresolved critical finding. It posts no check; answer its comment and re-verify.
-
-**Merge gate.** Rulesets enforce less than this, and this binds: CI green, `Grug - Elder` success on the head (neutral is not enough), `Grug - Chief` success or neutral, not behind base, every bot thread answered, and a test that fails without the fix. `gh pr checks` does not show threads, so read `reviewThreads` by GraphQL and `pulls/<n>/reviews`. Anyone merges what they built. Outside shadow, which today means `quadseven/loom` and `quadseven/grug`, Loom merges docs, test and app code tiers alone and holds deploy, security and cross-repo tiers for the operator. Every other Loom repo is in shadow: Loom runs every gate and records each merge or close for the operator instead of taking it, until the operator graduates the repo. A change to how brains merge, close or rewrite needs a fleet chat line and a 5 minute wait. Never use `--admin`.
+**Merge gate.** Rulesets enforce less than this, and this binds: CI green, `Grug - Elder` success on the head (neutral is not enough), `Grug - Chief` success or neutral, not behind base, every bot thread answered, and a test that fails without the fix. `gh pr checks` does not show threads, so read `reviewThreads` by GraphQL and `pulls/<n>/reviews`. Anyone merges what they built. Outside shadow means `quadseven/loom` and `quadseven/grug`, Loom merges docs, test and app code tiers alone and holds deploy, security and cross-repo tiers for the operator. Every other Loom repo is in shadow: Loom runs every gate and records each merge or close for the operator instead of taking it, until the operator graduates the repo. A change to how brains merge, close or rewrite needs a fleet chat line and a 5 minute wait. Never use `--admin`.
 
 **Human line.** People do: permanent deletion of records, creating, rotating or entering credentials, access grants, new spending, accepting terms. People decide: another brain's role and the fleet goal text. A second brain must agree, in writing, to clear a lane demotion, lift another brain's hold, or reopen a sound close. Everything else needs nobody. Ask with `needs:human` and one exact question. A relayed yes is not a yes. Never print a credential.
 
@@ -191,18 +183,24 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 
 Every agent writes PRs that pass `Grug - Chief` and `Grug - Elder` on the first push, including agents that read only this file.
 
-- Never write the at-sign followed by `grug`: that handle is an unrelated person. The bot is `grug-tribe[bot]`. `/grug improve` re-runs Elder; `/grug recheck` re-runs Chief.
-- Chief reads the PR body and holds the merge until each gate passes:
-  - `## Why` (or `## Summary`) with at least 5 words.
-  - `## Acceptance criteria` (or `## Test plan`) with at least 3 non-empty bullets.
-  - A `Size: XS|S|M|L` line. `XL` fails: split the work.
-  - `## Out of scope`, not empty.
-  - A plain-text ticket link: `Refs #N` or `Part of #N` (`Refs owner/name#N` across repos), never a markdown link. Every ticket named is an epic or sits under one.
-  - linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it.
-  - An unticked `## Operator steps before merge` step holds the PR for the operator.
-- Text in HTML comments counts for nothing, so a repo PR template is not a DoR body. Editing the body re-runs Chief.
-- Elder reviews the code. Answer every thread with "fixed in <sha>" or a concrete reason. Fix a real finding with a test that fails on the old code. A push dismisses the approval, so the new head needs a new review.
-- Run the repo's tests locally before pushing. Bodies are never hard-wrapped. One change per PR. Merge only through the repo's merge gate, never `--admin`.
+The bot is `grug-tribe[bot]`, driven by slash commands in a PR comment. Never write the at-sign followed by `grug`: that handle is an unrelated person. `/grug improve` re-runs Elder; `/grug recheck` re-runs Chief.
+
+Chief reads the PR body and holds the merge until each gate passes:
+- `## Why` (or `## Summary`) with at least 5 words.
+- `## Acceptance criteria` (or `## Test plan`) with at least 3 non-empty bullets.
+- A `Size: XS|S|M|L` line. `XL` fails: split the work.
+- `## Out of scope`, non-empty.
+- A plain-text ticket link: `Refs #N` or `Part of #N` (`Refs owner/name#N` across repos), never a markdown link. Every ticket named is an epic or sits under one.
+- linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it. Live source: the grug README in `quadseven/grug`, whose chief-check defines these boxes.
+- An unticked `## Operator steps before merge` step holds the PR for the operator.
+
+Text in HTML comments counts for nothing, so a repo PR template is not a DoR body. Editing the body re-runs Chief. A body with an agent marker (such as a session link) from an App author, or a Loom lane footer, gets a neutral Chief: `Hunt Plan skipped`. Neutral passes. A body with no marker gets the full check, so write the full shape every time.
+
+Elder reviews the code by LLM. Answer every thread with "fixed in <sha>" or a concrete reason. Fix a real finding with a test that fails on the old code. A push dismisses the approval, so the new head needs a new review. Five pushes in ten minutes pause Elder until `/grug resume`. A degraded or partial review says `Degraded review (<reason>): not a verdict`. It is not a pass, whether it concludes failure or neutral. Run `/grug improve` once the backend recovers.
+
+`Grug - Guard` scans for security problems and is advisory unless the repo turns on blocking. Haunt, once called Sentinel, comments when a PR closes over an unresolved critical finding. It posts no check; answer its comment and re-verify.
+
+Run the repo's tests locally before pushing. Bodies are never hard-wrapped. One change per PR. Merge only through the repo's merge gate, never `--admin`.
 
 ## High availability by default
 
