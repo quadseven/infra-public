@@ -279,12 +279,16 @@ def repo_url_pattern(allowed: list[str], owner: str = ORG_OWNER) -> str:
     uses, so a dotted name stops its match early - still flagged unless
     exempt, just named short in the printed match.
 
-    The exemption must reach a `/`, `?`, `#`, `.` or the end of the line: an
-    exemption for one name must not swallow a longer name that starts with
-    it (`infra` vs `infra-public`). The `.` is deliberate - a sentence
-    period right after an allowed repo's URL, and the `.git` on a clone URL,
-    both end the name; the cost is that a private repo whose name extends an
-    allowed name past a dot is only caught in its shorthand form.
+    The exemption must reach a `/`, `?`, `#`, `.`, `)`, `>`, `]` or the end
+    of the line: an exemption for one name must not swallow a longer name
+    that starts with it (`infra` vs `infra-public`). The `.` is deliberate -
+    a sentence period right after an allowed repo's URL, and the `.git` on a
+    clone URL, both end the name. The markdown and bracket closers `)`, `>`
+    and `]` end it the same way - a link such as
+    `[text](https://github.com/<owner>/<allowed-repo>)` is ordinary prose,
+    and a `)` is never part of a repo name. The cost is that a private repo
+    whose name extends an allowed name past any of those characters is only
+    caught in its shorthand form.
     """
     forms: set[str] = set()
     for entry in allowed:
@@ -295,7 +299,7 @@ def repo_url_pattern(allowed: list[str], owner: str = ORG_OWNER) -> str:
             forms.add(entry)
     exempt = ""
     if forms:
-        exempt = "(?!(?:%s)(?:[/?#.]|$))" % "|".join(re.escape(f) for f in sorted(forms))
+        exempt = "(?!(?:%s)(?:[/?#.)>\\]]|$))" % "|".join(re.escape(f) for f in sorted(forms))
     return (
         r"https?://(?:www\.)?github\.com/"
         + re.escape(owner)

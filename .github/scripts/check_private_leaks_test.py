@@ -268,6 +268,33 @@ class RepoUrls(unittest.TestCase):
     def test_own_repo_clone_url_with_git_suffix_is_clean(self):
         self.assertEqual(hits("git clone https://github.com/quadseven/infra-public.git"), [])
 
+    def test_markdown_link_to_allowed_repo_is_clean(self):
+        # A markdown link closes with `)` right after the name; that closer
+        # ends the name for the exemption, same as a sentence period.
+        self.assertEqual(hits("[Grug](https://github.com/quadseven/infra-public)"), [])
+        self.assertEqual(hits("[Docs](https://github.com/quadseven/infra-public/issues/1)"), [])
+
+    def test_markdown_link_to_other_repo_is_caught(self):
+        self.assertIn(
+            "private-repo-url",
+            hits("[Docs](https://github.com/quadseven/someplace/pull/5)")[0],  # leak-guard-allow: fixture
+        )
+
+    def test_parenthesised_allowed_repo_url_is_clean(self):
+        self.assertEqual(hits("(https://github.com/quadseven/infra-public)"), [])
+
+    def test_angle_autolink_allowed_repo_url_is_clean(self):
+        self.assertEqual(hits("<https://github.com/quadseven/infra-public>"), [])
+
+    def test_closers_never_swallow_a_longer_private_name(self):
+        # `infra-public` still fires when only `infra` is allowed, even when
+        # a markdown closer follows the longer name.
+        rules = build_patterns(["quadseven/infra"])
+        self.assertIn(
+            "private-repo-url",
+            hits("[Docs](https://github.com/quadseven/infra-public)", rules=rules)[0],  # leak-guard-allow: fixture
+        )
+
     def test_other_repo_url_is_caught(self):
         self.assertIn(
             "private-repo-url",
