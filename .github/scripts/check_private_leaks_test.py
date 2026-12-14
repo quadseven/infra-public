@@ -295,6 +295,34 @@ class RepoUrls(unittest.TestCase):
             hits("[Docs](https://github.com/quadseven/infra-public)", rules=rules)[0],  # leak-guard-allow: fixture
         )
 
+    def test_quoted_allowed_repo_url_is_clean(self):
+        # Code embeds URLs in string literals; a quote ends the repo name for
+        # the exemption, same as a markdown closer, because a quote is never
+        # part of a repo name.
+        self.assertEqual(hits('referer = "https://github.com/quadseven/infra-public"'), [])
+        self.assertEqual(hits("clone 'https://github.com/quadseven/infra-public.git'"), [])
+
+    def test_prose_space_after_allowed_repo_url_is_clean(self):
+        # Prose and shell commands write a URL bare in the middle of a line;
+        # the whitespace after the name ends the name for the exemption.
+        self.assertEqual(hits("see https://github.com/quadseven/infra-public for details"), [])
+        self.assertEqual(hits("git clone https://github.com/quadseven/infra-public && cd repo"), [])
+
+    def test_space_after_other_repo_url_is_caught(self):
+        self.assertIn(
+            "private-repo-url",
+            hits("see https://github.com/quadseven/someplace for details")[0],  # leak-guard-allow: fixture
+        )
+
+    def test_quote_never_swallows_a_longer_private_name(self):
+        # `infra-public` still fires when only `infra` is allowed, even when
+        # a string-literal quote follows the longer name.
+        rules = build_patterns(["quadseven/infra"])
+        self.assertIn(
+            "private-repo-url",
+            hits('x = "https://github.com/quadseven/infra-public"', rules=rules)[0],  # leak-guard-allow: fixture
+        )
+
     def test_other_repo_url_is_caught(self):
         self.assertIn(
             "private-repo-url",
