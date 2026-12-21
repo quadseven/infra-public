@@ -163,7 +163,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 **CI and required checks.** Required checks differ per repo, so read them live: `gh api repos/<owner>/<repo>/rules/branches/<default-branch>`. Every repo needs a PR and `Grug - Chief`; some add test jobs; some add `Grug - Elder`. Run each command in `.loom/validation.conf` before pushing, and read the failing workflow file before guessing at a red check.
 
 - Shared workflows come from `quadseven/infra-public`, pinned by full SHA.
-- Leak scan: reads the diff and the PR title and body, and a scan that cannot run is red. It has 9 rules: tailnet hosts, tailnet IPs, private-range IPs, server names, node names, user paths, MAC addresses, the stray mention, and cross-repo refs. A ref of the form `name#N` or `owner/name#N` to any other repo fails, public or not, unless the leak scan's `allowed-repo-refs` input lists that repo. Bare `#N` means this repo. A line with `leak-guard-allow` is exempt and visible in review; use it only for a real false positive.
+- Leak scan: reads the diff and the PR title and body, and a scan that cannot run is red. It has 14 default rules: private provenance comments, tailnet hosts, tailnet IPs, private-range IPs, server names, node names, user paths, MAC addresses, the stray mention, cross-repo refs, org repo URLs, personal email addresses, street addresses, and city-state-ZIP lines. A ref of the form `name#N` or `owner/name#N`, or a GitHub URL to another repo in the org, fails, public or not, unless the leak scan's `allowed-repo-refs` input lists that repo. Bare `#N` means this repo. A line with `leak-guard-allow` (or `personal-data-allow` for generic personal-data shapes) is exempt and visible in review; use it only for a real false positive.
 - Leak scan commit history: `leak-scan` inspects individual commit patches and messages as well as the PR diff, so clearing a hit introduced in an earlier commit requires amending or rebasing that commit rather than adding a follow-up fix commit.
 - Bare stdlib CI tests: repos with bare stdlib `python3 -m unittest` CI jobs run without third-party virtualenv packages (such as `PyYAML` or `urllib3`), so test stdlib automation modules with bare `python3 -m unittest` before pushing.
 - Runners: this repo is public, so its Actions minutes on GitHub-hosted runners are free, and the self-hosted pools are shared capacity that private repos depend on. Every job runs on a hosted label (`ubuntu-latest`, `ubuntu-24.04-arm`, a hosted macOS or Windows label) unless it needs a private network or cluster, a real device, a secret that must not leave owned machines, or a signing identity held on one. Checks, lint, tests and debug builds never take a self-hosted label here, and a reusable's `runner` input keeps its hosted default.
@@ -238,8 +238,8 @@ templates, and the `spark_cave` Python package.
 
 | Path | Holds |
 | --- | --- |
-| `.github/workflows/` | `_reusable.*`, `check.*`, `build.*`, `deploy.*`, `ship.*` for callers; `self-*` and `canary.*` run them here |
-| `.github/scripts/` | Guard scripts, standard library only, each with a `<name>_test.py` beside it; `close-completeness/` is Node |
+| `.github/workflows/` | `_reusable.*`, `build.*`, `deploy.*`, `ship.*`, `sync.public-repo-docs.yml`, `ticket-evidence.yml`, and reusable `check.*` (`check.python.yml`, `check.rust.yml`, `check.issue-close-completeness.yml`) for callers; most `check.*.yml` files run repo-local CI checks, and `self-*` / `canary.*` run reusables here |
+| `.github/scripts/` | Guard scripts, standard library only, each with a `<name>_test.py` beside it; `close-completeness/` and `ticket-evidence/` are Node |
 | `.loom/validation.conf` | The local check list; each line names the workflow step that runs it |
 | `templates/public-repo/` | Canonical `AGENTS.md` and `CLAUDE.md` for every public repo, and the README standard |
 | `docs/reusables.md` | Generated inputs reference |
@@ -277,7 +277,7 @@ templates, and the `spark_cave` Python package.
   anything else.
 - `.pre-commit-config.yaml` is managed by Pulumi. Change the standard at its source.
 - `Grug - Chief` is the only required check in the ruleset. PRs also run CodeQL,
-  the leak scan and CI config freshness; the merge gate below makes a red one a
+  the leak scan and CI config freshness; the merge gate above makes a red one a
   blocker.
 
 ## Notes on the shared section
@@ -294,7 +294,7 @@ The section `How work moves here` above is synced. These lines are where this re
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
-- A `name#N` or `owner/name#N` ref to any other repo in an issue or PR, public repos included: the leak scan fails `[private-issue-ref]` on the issue or PR event (10 runs on 5 items, #184, #218, #229, #235, #246); only the private tracker's bare `infra#N`, listed in `self-leak-scan.yml`, passes, so link a public repo's ticket by its full URL or describe it, and run `python3 .github/scripts/check_private_leaks.py --text-file body.md` before filing or editing.
+- A `name#N` or `owner/name#N` ref, or a GitHub URL to another repo in this org, in an issue or PR (public repos included): the leak scan fails `[private-issue-ref]` or `[private-repo-url]` on the issue or PR event (10 runs on 5 items, #184, #218, #229, #235, #246); only the private tracker's bare `infra#N`, listed in `self-leak-scan.yml`, passes, so describe another org repo's ticket in prose instead of linking it, and run `python3 .github/scripts/check_private_leaks.py --text-file body.md` before filing or editing.
 - A new function over cyclomatic 15 or cognitive 25 in a guard script: Elder raises `high-complexity` (6 findings on 2 PRs, #224, #227); run Elder's rule set before pushing: `git diff --name-only --diff-filter=AM origin/main -- '*.py' | xargs -r uvx --from 'ruff>=0.16,<0.17' ruff check --isolated --output-format concise --select S,B,ASYNC,C901 --ignore S101,B008,S603,S607 --config 'lint.mccabe.max-complexity = 15'`. It scores cyclomatic only, so split a long nested scanner anyway.
 - A guard that catches a parse error and returns its input unchanged, or a script step with an uncaught API call: Elder raises `silent-exception-swallow` (4 findings on 2 PRs, #218, #224); a guard fails closed on input it cannot parse, with a test for that input.
 - An internal service name, live env prefix, bucket name, or private repo slug copied into a public docstring or test fixture: violates the public-repo privacy policy and fails the allowlist placeholder guards (`python/spark_cave/tests/test_placeholder_hygiene.py` and `CrossRepoRefPins.test_three_pins_uses_only_generic_placeholder_repos` in `.github/scripts/fleet_drift_test.py`); use only approved generic placeholders (`APP`, `APP_SECONDARY`, `demo-persona`, `example-cave-payloads`, `o/alpha`, `o/beta`, `o/gamma`).

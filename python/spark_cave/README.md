@@ -47,7 +47,12 @@ is never called for pending results, connector failures or invalid parsed values
 
 ## Test
 
-    cd python/spark_cave && uv run pytest
+```sh
+cd python/spark_cave
+uvx ruff@0.15.10 check .
+uvx ruff@0.15.10 format --check .
+uv run --frozen pytest -q
+```
 
 ## Provenance
 
