@@ -18,6 +18,8 @@ import re
 import unittest
 from pathlib import Path
 
+import check_private_leaks
+
 ROOT = Path(__file__).resolve().parents[2]
 README = ROOT / "README.md"
 
@@ -154,6 +156,22 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
             root_header,
             template_header,
             "AGENTS.md above the sync marker must match templates/public-repo/AGENTS.md byte-for-byte",
+        )
+
+    def test_synced_agents_leak_scan_rule_count_matches_script(self) -> None:
+        header = self._synced_header(ROOT / "templates" / "public-repo" / "AGENTS.md")
+        match = re.search(r"It has (\d+) (?:default )?rules:", header)
+        self.assertIsNotNone(
+            match,
+            "templates/public-repo/AGENTS.md must state the default leak-scan rule count",
+        )
+        documented = int(match.group(1))
+        actual = len(check_private_leaks.build_patterns())
+        self.assertEqual(
+            documented,
+            actual,
+            f"templates/public-repo/AGENTS.md documents {documented} leak-scan rules, "
+            f"but check_private_leaks.build_patterns() compiles {actual}",
         )
 
     def test_synced_agents_has_no_private_tracker_or_repo_refs(self) -> None:

@@ -77,8 +77,9 @@ request. `reusable_docs.py` generates the reference page from the workflows.
 
 ## Run and test locally
 
-Every check CI runs on a pull request is listed, in order, in
-[`.loom/validation.conf`](.loom/validation.conf). To run them all:
+Root guard and workflow checks are listed, in order, in
+[`.loom/validation.conf`](.loom/validation.conf) (excluding `python/spark_cave`,
+the leak scan, CodeQL, CI config freshness and canaries). To run them all:
 
 ```sh
 python3 .github/scripts/validation_contract.py --run
@@ -86,18 +87,22 @@ python3 .github/scripts/validation_contract.py --run
 
 It needs Python 3.11 or later and Node 24. CI runs the same contract on every
 pull request that touches it (`check.loom-validation.yml`).
-`python/spark_cave` has its own suite: from that directory,
-`uv run --frozen pytest -q`.
+`python/spark_cave` has its own suite (`check.spark-cave.yml`): from that
+directory, run `uvx ruff@0.15.10 check .`, `uvx ruff@0.15.10 format --check .`,
+and `uv run --frozen pytest -q`.
 
 ## Configuration
 
 Some paths need infrastructure that does not ship with this repository.
 None is needed for the lint, test and build-only paths.
 
-- **Registry push.** `build.container*.yml`, `ship.python.yml` and
-  `deploy.k8s.yml` push to ECR through an AWS role you trust for GitHub
-  OIDC (`role_to_assume` / `aws-role-arn`), or to GHCR with the caller's
-  `packages: write`. With `push: false` they only build.
+- **Registry push.** Container builds and Kubernetes deploys authenticate
+  differently. `build.container.yml` supports `registry-type: ecr` (through an
+  AWS role you trust for GitHub OIDC via `role_to_assume`) or `none`, and
+  `build.container-multiarch.yml` and `ship.python.yml` support `ghcr` (with
+  the caller's `packages: write`), `ecr`, or `none`; with `push: false` they
+  only build. `deploy.k8s.yml` requires the `registry-host` input and
+  `registry-username` / `registry-password` secrets, and has no `push` input.
 - **Pages site.** `deploy.pages.yml` publishes to a repository with GitHub
   Pages enabled (source: GitHub Actions) and a `github-pages` environment,
   with the caller's `pages: write` and `id-token: write`. With
@@ -109,13 +114,14 @@ None is needed for the lint, test and build-only paths.
 - **Leak-scan deny list.** `_reusable.leak-scan.yml` checks generic shapes
   with no setup. Its optional second layer reads extra terms (names,
   product words) from an SSM parameter through an AWS role you supply.
-- **Runners.** Every reusable takes a runner input. The defaults are
-  GitHub-hosted runners; point them at your own pool if you have one.
-  A public repository keeps the hosted default: its Actions minutes
-  are free, and a self-hosted pool is shared capacity. Take a
-  self-hosted label only for a job that needs a private network, a
-  cluster, a real device, a secret that must not leave your machines, or
-  a signing identity held on one of them.
+- **Runners.** Most reusables accept a runner input (`runner`, `runs_on`, or
+  per-arch runner inputs), except `_reusable.size-ratchet.yml`, which pins
+  `ubuntu-latest`. The defaults are GitHub-hosted runners; point them at your
+  own pool if you have one. A public repository keeps the hosted default: its
+  Actions minutes are free, and a self-hosted pool is shared capacity. Take a
+  self-hosted label only for a job that needs a private network, a cluster, a
+  real device, a secret that must not leave your machines, or a signing
+  identity held on one of them.
 
 ## Scripts and packages
 
