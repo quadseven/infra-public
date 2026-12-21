@@ -433,6 +433,8 @@ const GH_FORMS = [
 ];
 // gh api flags that send a body or change the method away from GET.
 const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
+// jq primitives that read subprocess environment variables or input streams.
+const GH_JQ_DENY = /\$ENV|\benv\b|\binputs?\b|\$__loc__|\bgetpath\b|\binput_filename\b/;
 const CURL_SHORT = new Set(["f", "s", "S", "L", "I"]);
 const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--location", "--head", "--compressed"]);
 const CURL_TIMED = new Set(["-m", "--max-time", "--connect-timeout"]);
@@ -483,6 +485,43 @@ function validateGhApiArgs(args) {
   return null;
 }
 
+function extractGhJqFilters(args) {
+  const filters = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--jq" || a === "-q") {
+      if (i + 1 >= args.length || !args[i + 1].trim()) {
+        return { ok: false, why: `gh ${a} needs a jq filter expression` };
+      }
+      filters.push(args[++i]);
+    } else if (a.startsWith("--jq=")) {
+      const expr = a.slice(5);
+      if (!expr.trim()) return { ok: false, why: "gh --jq needs a jq filter expression" };
+      filters.push(expr);
+    } else if (a.startsWith("-q=")) {
+      const expr = a.slice(3);
+      if (!expr.trim()) return { ok: false, why: "gh -q needs a jq filter expression" };
+      filters.push(expr);
+    } else if (a.startsWith("-q")) {
+      const expr = a.slice(2);
+      if (!expr.trim()) return { ok: false, why: "gh -q needs a jq filter expression" };
+      filters.push(expr);
+    }
+  }
+  return { ok: true, filters };
+}
+
+function validateGhJqArgs(args) {
+  const extracted = extractGhJqFilters(args);
+  if (!extracted.ok) return extracted;
+  for (const expr of extracted.filters) {
+    if (GH_JQ_DENY.test(expr)) {
+      return { ok: false, why: "gh jq filter may not read environment or input streams" };
+    }
+  }
+  return null;
+}
+
 function validateGhCommand(argv, args) {
   const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
   if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
@@ -490,6 +529,8 @@ function validateGhCommand(argv, args) {
     const err = validateGhApiArgs(args);
     if (err) return err;
   }
+  const jqErr = validateGhJqArgs(args);
+  if (jqErr) return jqErr;
   return { ok: true, argv };
 }
 

@@ -309,3 +309,53 @@ test("commandShape validates gh, curl, DNS flags and keeps refusal messages exac
     assert.equal(res.why, expectedWhy, cmd);
   }
 });
+
+test("gh jq filter validation allows field access and refuses env/input primitives and missing values", () => {
+  for (const cmd of [
+    "gh api repos/o/r/contents/x --jq .path",
+    "gh api repos/o/r --jq '.items[].name'",
+    "gh api repos/o/r --jq=.environment",
+    "gh api repos/o/r -q .state",
+    "gh api repos/o/r -q=.name",
+    "gh api repos/o/r -q.path",
+    "gh issue view 1 --json title --jq .title",
+    "gh pr list --json number -q '.[].number'",
+    "gh run list --json status --jq '.[0].status'",
+    "gh release view v1 --json tagName -q .tagName",
+  ]) {
+    assert.ok(E.commandShape(cmd).ok, cmd);
+  }
+
+  const denied = [
+    ["gh api repos/o/r --jq 'env.GH_TOKEN | @base64'", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r --jq=env", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r -q env.GH_TOKEN", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r -q=env", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r -qenv", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r -qenv.GH_TOKEN", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r --jq .path --jq env", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r --jq .path -qenv", "gh jq filter may not read environment or input streams"],
+    ["gh issue view 1 --json title -q env", "gh jq filter may not read environment or input streams"],
+    ["gh pr view 1 --json title --jq 'inputs'", "gh jq filter may not read environment or input streams"],
+    ["gh run view 1 --json status --jq 'input'", "gh jq filter may not read environment or input streams"],
+    ["gh release list --json tagName --jq 'getpath([\"a\"])'", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r --jq input_filename", "gh jq filter may not read environment or input streams"],
+    ["gh api repos/o/r --jq", "gh --jq needs a jq filter expression"],
+    ["gh api repos/o/r -q", "gh -q needs a jq filter expression"],
+    ["gh api repos/o/r --jq=", "gh --jq needs a jq filter expression"],
+    ["gh api repos/o/r -q=", "gh -q needs a jq filter expression"],
+    ["gh api repos/o/r --jq .path --jq", "gh --jq needs a jq filter expression"],
+    ["gh issue view 1 --json title -q", "gh -q needs a jq filter expression"],
+  ];
+  for (const [cmd, expectedWhy] of denied) {
+    const res = E.commandShape(cmd);
+    assert.equal(res.ok, false, cmd);
+    assert.equal(res.why, expectedWhy, cmd);
+  }
+
+  const rs = runProofs([
+    { issue: 1, text: "Check API", command: "gh api repos/o/r --jq 'env.GH_TOKEN | @base64'" },
+  ]);
+  assert.equal(rs[0].exit, 126);
+  assert.match(rs[0].output, /refused: gh jq filter may not read environment or input streams/);
+});
