@@ -17,21 +17,20 @@ name: sync · public-repo docs
 # version; anything else is left alone, with a warning that says how to adopt
 # the marker.
 #
-# The sync PR is pushed and opened with a GitHub App installation token when
-# the caller passes DOCS_SYNC_APP_CLIENT_ID and DOCS_SYNC_APP_KEY. GitHub starts no
-# pull_request or push workflow for a push or PR made with GITHUB_TOKEN, so a
-# sync PR opened that way never ran the target repo's required checks and sat
-# unmergeable ("Required status check ... is expected") until someone closed
-# and reopened it by hand. An App's push and PR do start them. Without the two
-# secrets the job falls back to GITHUB_TOKEN and says so with a ::warning; with
-# only one of them, or an App that cannot mint a token for this repo, it fails
-# instead of quietly opening a PR that can never merge.
+# The sync PR is pushed and opened with a GitHub App installation token, minted
+# in the job for the calling repo alone. GitHub starts no pull_request or push
+# workflow for a push or PR made with the job's own token, so a sync PR opened
+# that way never runs the target repo's required checks and can never merge.
+# There is no fallback to that token: when a sync is due and an App secret is
+# missing, or the App is not installed on the repo, the job fails and says so.
+# The commit is made through the API rather than with git, because GitHub signs
+# an App's API commit and a pushed one stays unverified.
 #
 # Consumed cross-repo as
 # uses: quadseven/infra-public/.github/workflows/sync.public-repo-docs.yml@<sha>
-# Caller grants contents: write, pull-requests: write, and passes the two App
-# secrets by name. Not `secrets: inherit`: that hands this cross-repo workflow
-# every secret the caller holds.
+# Caller grants contents: read and passes the two App secrets by name. Not
+# `secrets: inherit`: that hands this cross-repo workflow every secret the
+# caller holds.
 #
 # Example caller (5-line thin wrapper in the consuming repo):
 #   on:
@@ -40,7 +39,7 @@ name: sync · public-repo docs
 #   jobs:
 #     sync:
 #       uses: quadseven/infra-public/.github/workflows/sync.public-repo-docs.yml@<sha>
-#       permissions: { contents: write, pull-requests: write }
+#       permissions: { contents: read }
 #       secrets:
 #         DOCS_SYNC_APP_CLIENT_ID: ${{ secrets.DOCS_SYNC_APP_CLIENT_ID }}
 #         DOCS_SYNC_APP_KEY: ${{ secrets.DOCS_SYNC_APP_KEY }}
@@ -63,17 +62,18 @@ on:
         required: false
         type: string
         default: "chore"
+    # Not `required: true`: GitHub would refuse to start the run, with no job
+    # log. `Check sync App secrets` fails with the missing name instead.
     secrets:
       DOCS_SYNC_APP_CLIENT_ID:
-        description: "Client ID of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Optional: without it the job falls back to GITHUB_TOKEN with a warning."
+        description: "Client ID of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Without it a due sync fails and names it."
         required: false
       DOCS_SYNC_APP_KEY:
-        description: "PEM private key of that App. Required when DOCS_SYNC_APP_CLIENT_ID is set."
+        description: "PEM private key of that App. Without it a due sync fails and names it."
         required: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   sync:
@@ -85,8 +85,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: target
-          # The push in `Open sync PR` carries its own credential (the App
-          # token when there is one), so nothing is left in .git/config.
+          # Every write goes through the API with the App token, so no
+          # credential is left in .git/config.
           persist-credentials: false
 
       - name: Checkout canonical docs
@@ -159,29 +159,25 @@ jobs:
       # which the action revokes when the job ends. The key never enters a
       # shell environment: this step reads only whether each secret is set.
       - name: Check sync App secrets
-        id: app_cfg
         if: steps.diff.outputs.changed == 'true'
         env:
           HAS_CLIENT_ID: ${{ secrets.DOCS_SYNC_APP_CLIENT_ID != '' }}
           HAS_KEY: ${{ secrets.DOCS_SYNC_APP_KEY != '' }}
         run: |
           set -euo pipefail
-          if [ "$HAS_CLIENT_ID" != "true" ] && [ "$HAS_KEY" != "true" ]; then
-            echo "::warning title=sync PR uses GITHUB_TOKEN::DOCS_SYNC_APP_CLIENT_ID and DOCS_SYNC_APP_KEY are not passed, so this sync PR is pushed with GITHUB_TOKEN and GitHub starts none of its pull_request checks. A required check then never reports and the PR cannot merge until an App or a person closes and reopens it. Pass both secrets by name in the caller's secrets: block to fix."
-            echo "use_app=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$HAS_CLIENT_ID" != "true" ] || [ "$HAS_KEY" != "true" ]; then
-            echo "::error::only one of DOCS_SYNC_APP_CLIENT_ID and DOCS_SYNC_APP_KEY is set; pass both or neither"
+          missing=()
+          [ "$HAS_CLIENT_ID" = "true" ] || missing+=(DOCS_SYNC_APP_CLIENT_ID)
+          [ "$HAS_KEY" = "true" ] || missing+=(DOCS_SYNC_APP_KEY)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=docs sync App secret missing::Not set: ${missing[*]}. A sync is due, but no PR was opened or updated: one pushed with the job's own token starts no checks and can never merge. Set both secrets in this repo and pass them by name in the caller's secrets: block."
             exit 1
           fi
-          echo "use_app=true" >> "$GITHUB_OUTPUT"
 
       # Scoped to the target repo and the two permissions the sync uses. Fails
-      # the job when the App is not installed there, rather than falling back.
+      # the job when the App is not installed there.
       - name: Mint sync App token
         id: app
-        if: steps.diff.outputs.changed == 'true' && steps.app_cfg.outputs.use_app == 'true'
+        if: steps.diff.outputs.changed == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.DOCS_SYNC_APP_CLIENT_ID }}
@@ -272,23 +268,70 @@ jobs:
           python3 "$SCANNER" --diff "$base...HEAD"
           python3 "$SCANNER" --text-file ../pr-text.txt
 
+      # GitHub signs a commit made through its API with an App token when the
+      # request names no author or committer. The tree must equal the one the
+      # scan read, and the branch moves only once the commit is verified, in one
+      # step, so an open sync PR is updated and never closed by an empty diff.
+      - name: Push verified sync commit
+        if: steps.diff.outputs.changed == 'true'
+        working-directory: target
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BRANCH: ${{ inputs.branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          base=$(cat ../sync-base.txt)
+          python3 - "$base" > ../sync-tree.json <<'PY'
+          import json, subprocess, sys
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE).stdout.decode()
+
+          base = sys.argv[1]
+          tree = []
+          for path in git("diff", "--name-only", base, "HEAD").splitlines():
+              mode = git("ls-tree", "HEAD", "--", path).split()[0]
+              tree.append({"path": path, "mode": mode, "type": "blob", "content": git("show", "HEAD:" + path)})
+          json.dump({"base_tree": git("rev-parse", base + "^{tree}").strip(), "tree": tree}, sys.stdout)
+          PY
+          tree=$(gh api "repos/$REPO/git/trees" --input ../sync-tree.json --jq .sha)
+          if [ "$tree" != "$(git rev-parse 'HEAD^{tree}')" ]; then
+            echo "::error::the tree GitHub built ($tree) differs from the scanned commit; the sync branch was not touched"
+            exit 1
+          fi
+          python3 - "$base" "$tree" "$(git log -1 --format=%B)" > ../sync-commit.json <<'PY'
+          import json, sys
+
+          json.dump({"message": sys.argv[3], "tree": sys.argv[2], "parents": [sys.argv[1]]}, sys.stdout)
+          PY
+          made=$(gh api "repos/$REPO/git/commits" --input ../sync-commit.json --jq '"\(.sha) \(.verification.verified)"')
+          sha=${made% *}
+          if [ "${made#* }" != "true" ]; then
+            echo "::error::GitHub did not sign the sync commit ($sha is not verified); the sync branch was not touched"
+            exit 1
+          fi
+          refs=$(gh api "repos/$REPO/git/matching-refs/heads/$BRANCH" --jq '.[].ref')
+          if grep -qxF "refs/heads/$BRANCH" <<<"$refs"; then
+            gh api "repos/$REPO/git/refs/heads/$BRANCH" -X PATCH -f "sha=$sha" -F force=true --jq .object.sha
+          else
+            gh api "repos/$REPO/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$sha" --jq .object.sha
+          fi
+
       - name: Open sync PR
         if: steps.diff.outputs.changed == 'true'
         working-directory: target
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           BRANCH: ${{ inputs.branch }}
           LABEL: ${{ inputs.pr_label }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           title=$(cat ../pr-title.txt)
           body=$(cat ../pr-body.txt)
-          # GH_TOKEN makes the push the App's push when the App minted one.
-          git push -f "https://x-access-token:${GH_TOKEN}@${GITHUB_SERVER_URL#https://}/${REPO}.git" "$BRANCH"
 
-          existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' || true)
-          if [[ -n "$existing" && "$existing" != "null" ]]; then
+          existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [[ -n "$existing" ]]; then
             gh pr edit "$existing" --body "$body"
             exit 0
           fi

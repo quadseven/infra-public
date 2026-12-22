@@ -12,7 +12,9 @@ on:
 
 jobs:
   sync:
-    uses: quadseven/infra-public/.github/workflows/sync.public-repo-docs.yml@c4c758b29f066db831d4133959cddc691f110f15
+    uses: ./.github/workflows/sync.public-repo-docs.yml
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+    secrets:
+      DOCS_SYNC_APP_CLIENT_ID: ${{ secrets.DOCS_SYNC_APP_CLIENT_ID }}
+      DOCS_SYNC_APP_KEY: ${{ secrets.DOCS_SYNC_APP_KEY }}

@@ -455,8 +455,8 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/sync_docs
 
 | Name | Required | Description |
 | --- | --- | --- |
-| `DOCS_SYNC_APP_CLIENT_ID` | no | Client ID of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Optional: without it the job falls back to GITHUB_TOKEN with a warning. |
-| `DOCS_SYNC_APP_KEY` | no | PEM private key of that App. Required when DOCS_SYNC_APP_CLIENT_ID is set. |
+| `DOCS_SYNC_APP_CLIENT_ID` | no | Client ID of the GitHub App that pushes and opens the sync PR, so the target repo's pull_request checks run. Without it a due sync fails and names it. |
+| `DOCS_SYNC_APP_KEY` | no | PEM private key of that App. Without it a due sync fails and names it. |
 
 
 ## ticket-evidence.yml
