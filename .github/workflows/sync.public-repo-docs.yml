@@ -281,6 +281,11 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # The name goes into API paths: a plain branch name only.
+          if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || ! git check-ref-format "refs/heads/$BRANCH"; then
+            echo "::error::the branch input is not a plain branch name; nothing was pushed"
+            exit 1
+          fi
           base=$(cat ../sync-base.txt)
           python3 - "$base" > ../sync-tree.json <<'PY'
           import json, subprocess, sys

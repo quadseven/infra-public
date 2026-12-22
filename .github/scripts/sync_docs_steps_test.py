@@ -150,22 +150,21 @@ class AppSecrets(unittest.TestCase):
     def check(self, has_client_id: str, has_key: str) -> subprocess.CompletedProcess[str]:
         return run(step_script(CHECK, WORKFLOW.read_text()), {"HAS_CLIENT_ID": has_client_id, "HAS_KEY": has_key})
 
-    def test_both_secrets_pass(self):
+    def test_both_secrets_use_the_app(self):
         done = self.check("true", "true")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertNotIn("::", done.stdout)
 
-    def test_a_missing_secret_fails_and_is_named(self):
-        # The names expected are exactly the secrets the two flags say are unset.
-        for client_id, key, missing in (
-            ("false", "false", "DOCS_SYNC_APP_CLIENT_ID DOCS_SYNC_APP_KEY"),
-            ("false", "true", "DOCS_SYNC_APP_CLIENT_ID"),
-            ("true", "false", "DOCS_SYNC_APP_KEY"),
-        ):
-            with self.subTest(client_id=client_id, key=key):
-                done = self.check(client_id, key)
-                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-                self.assertIn(f"::error title=docs sync App secret missing::Not set: {missing}. ", done.stdout)
+    def assert_fails_naming(self, done: subprocess.CompletedProcess[str], missing: str) -> None:
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"::error title=docs sync App secret missing::Not set: {missing}. ", done.stdout)
+
+    def test_no_secrets_fail_and_name_both(self):
+        self.assert_fails_naming(self.check("false", "false"), "DOCS_SYNC_APP_CLIENT_ID DOCS_SYNC_APP_KEY")
+
+    def test_one_secret_fails(self):
+        self.assert_fails_naming(self.check("false", "true"), "DOCS_SYNC_APP_CLIENT_ID")
+        self.assert_fails_naming(self.check("true", "false"), "DOCS_SYNC_APP_KEY")
 
     def test_no_step_can_use_the_job_token(self):
         text = WORKFLOW.read_text()
@@ -216,6 +215,9 @@ class PushVerified(unittest.TestCase):
     author; a plain git push leaves it unsigned."""
 
     BRANCH = "chore/sync-public-repo-docs"
+    # Non-ASCII, quotes and no final newline: the published file must match
+    # what was synced byte for byte.
+    NEW = '# Agents\n\n"New" policy \u00b7 no newline at end'
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -252,9 +254,7 @@ class PushVerified(unittest.TestCase):
         ).stdout.strip()
 
     def push(self, **env: str) -> subprocess.CompletedProcess[str]:
-        # Non-ASCII, quotes and no final newline: the published file must
-        # match the local commit byte for byte.
-        (self.target / "AGENTS.md").write_text('# Agents\n\n"New" policy \u00b7 no newline at end', encoding="utf-8")
+        (self.target / "AGENTS.md").write_text(self.NEW, encoding="utf-8")
         text = WORKFLOW.read_text()
         prepared = run(step_script(PREPARE, text), {"BRANCH": self.BRANCH}, cwd=str(self.target))
         self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
@@ -269,7 +269,12 @@ class PushVerified(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         commit = json.loads((self.work / "sync-commit.json").read_text())
         self.assertEqual(commit["parents"], [self.base])
-        self.assertEqual(commit["tree"], self.rev("HEAD^{tree}"))
+        # The published tree holds the synced text and setUp's other files.
+        for name, text in (("AGENTS.md", self.NEW), ("CLAUDE.md", "# Claude\n"), ("other.txt", "untouched\n")):
+            blob = subprocess.run(
+                ["git", "show", f"{commit['tree']}:{name}"], cwd=self.target, check=True, capture_output=True
+            ).stdout
+            self.assertEqual(blob, text.encode("utf-8"), name)
         # GitHub's bot-signature rule: no custom author, committer or signature.
         self.assertEqual(sorted(commit), ["message", "parents", "tree"])
         writes = self.ref_writes()
@@ -299,6 +304,15 @@ class PushVerified(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("differs from the scanned commit", done.stdout)
         self.assertEqual(self.ref_writes(), [])
+
+    def test_a_branch_name_that_would_reshape_the_api_path_is_refused(self):
+        for name in ("a/../b", "x?y", "x#y", "x%2fy", "x y", "/x", ""):
+            with self.subTest(name=name):
+                done = self.push(BRANCH=name)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("not a plain branch name", done.stdout)
+                self.assertEqual(self.log.read_text(), "", "no API call was made")
+                git(self.target, "checkout", "-q", "main")
 
     def test_a_failed_branch_lookup_fails_the_step(self):
         done = self.push(FAKE_REFS_FAIL="1")
@@ -348,7 +362,7 @@ class KeyExposure(unittest.TestCase):
         self.assertNotIn("ref: main", fetch)
         self.assertIn("persist-credentials: false", fetch)
 
-    def test_push_and_pr_use_the_minted_token(self):
+    def test_open_step_pushes_and_calls_gh_with_the_minted_token(self):
         for name in (PUSH, OPEN):
             self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token }}\n", self.body[name])
         self.assertNotIn("git push", self.text)
