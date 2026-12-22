@@ -10,6 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const E = require("./evidence.js");
 const { runProofs, proofEnv, scrub } = require("./prove.js");
 
@@ -77,11 +78,22 @@ const WORKFLOW = path.join(__dirname, "..", "..", "workflows", "ticket-evidence.
 const SCRIPTS = path.join(__dirname, "..");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
-function scripts(yaml) {
+/** One job's text, from its key to the next job's. */
+function jobText(name) {
+  const lines = fs.readFileSync(WORKFLOW, "utf8").split("\n");
+  const start = lines.indexOf(`  ${name}:`);
+  assert.notEqual(start, -1, `no ${name} job in the workflow`);
+  const end = lines.findIndex((l, i) => i > start && /^ {2}[\w-]+:\s*$/.test(l));
+  return lines.slice(start, end === -1 ? lines.length : end).join("\n");
+}
+
+/** The block scalars under one key (`script` or `run`), dedented. */
+function scripts(yaml, key = "script") {
   const lines = yaml.split("\n");
+  const opener = new RegExp(`^\\s*${key}:\\s*\\|\\s*$`);
   const out = [];
   lines.forEach((l, start) => {
-    if (!/^\s*script:\s*\|\s*$/.test(l)) return;
+    if (!opener.test(l)) return;
     const keyIndent = l.match(/^\s*/)[0].length;
     const body = [];
     for (const line of lines.slice(start + 1)) {
@@ -94,8 +106,8 @@ function scripts(yaml) {
   return out;
 }
 
-async function runStep(index, { issues, comments, env = {}, payload = {}, eventName = "schedule" }) {
-  const calls = { update: [], createComment: [], removeLabel: [], output: {} };
+async function runStep(job, { issues = {}, comments = {}, env = {}, payload = {}, eventName = "schedule" }) {
+  const calls = { update: [], create: [], createComment: [], removeLabel: [], output: {} };
   const github = {
     rest: {
       issues: {
@@ -103,14 +115,16 @@ async function runStep(index, { issues, comments, env = {}, payload = {}, eventN
         get: async ({ issue_number }) => ({ data: issues[issue_number] }),
         listComments: async ({ issue_number }) => comments[issue_number] || [],
         update: async (a) => calls.update.push(a),
+        create: async (a) => { calls.create.push(a); return { data: { number: 90, html_url: "https://github.com/o/r/issues/90" } }; },
         createComment: async (a) => calls.createComment.push(a),
         removeLabel: async (a) => calls.removeLabel.push(a),
       },
     },
-    paginate: async (fn, params) => fn(params),
+    // The real paginate returns the items, not the page around them.
+    paginate: async (fn, params) => { const r = await fn(params); return Array.isArray(r) ? r : r.data; },
   };
   const context = { payload, eventName, runId: 9, serverUrl: "https://github.com", repo: { owner: "o", repo: "r" } };
-  const core = { info: () => {}, setOutput: (k, v) => { calls.output[k] = v; } };
+  const core = { info: () => {}, warning: () => {}, setOutput: (k, v) => { calls.output[k] = v; } };
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tep-"));
   for (const dir of ["ticket-evidence", "close-completeness"]) {
     const dest = path.join(root, "_ticket-evidence-src", ".github", "scripts", dir);
@@ -120,18 +134,22 @@ async function runStep(index, { issues, comments, env = {}, payload = {}, eventN
     }
   }
   process.env.GITHUB_WORKSPACE = root;
+  const before = { ...process.env };
   Object.assign(process.env, env);
   try {
-    const fn = new AsyncFunction("github", "context", "core", "require", scripts(fs.readFileSync(WORKFLOW, "utf8"))[index]);
+    const fn = new AsyncFunction("github", "context", "core", "require", scripts(jobText(job))[0]);
     await fn(github, context, core, require);
   } finally {
+    for (const k of Object.keys(env)) {
+      if (k in before) process.env[k] = before[k]; else delete process.env[k];
+    }
     fs.rmSync(root, { recursive: true, force: true });
   }
   return calls;
 }
 
-const COLLECT = 1;
-const SETTLE = 2;
+const COLLECT = "collect";
+const SETTLE = "settle";
 const ticket = (body = TICKET) => ({ number: 7, state: "open", body, labels: [{ name: E.PROOF_LABEL }] });
 
 test("collect lists only runnable proofs of unticked boxes from workflow records", async () => {
@@ -182,6 +200,167 @@ test("the prove job holds only read scopes and no repository secret", () => {
   assert.match(prove, /permissions:\n {6}issues: read\n {6}contents: read\n/);
   assert.doesNotMatch(prove, /secrets\./);
   assert.doesNotMatch(prove, /: write/);
+});
+
+// --- the prove job brings its own tools --------------------------------------
+
+test("no shell step of the prove job calls node", () => {
+  const job = jobText("prove");
+  const runs = [...scripts(job, "run"), ...(job.match(/^\s*(?:- )?run: [^|>].*$/gm) || [])];
+  for (const r of runs) assert.doesNotMatch(r, /(^|[\s;&|(])(node|npm|npx)\s/m);
+});
+
+test("the prove step runs prove.js inside the pinned script action and sets its results", async () => {
+  assert.match(jobText("prove"), /- id: run\n(?: {8}.*\n)*? {8}uses: actions\/github-script@[0-9a-f]{40} # v\d/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "teo-"));
+  const file = path.join(dir, "output");
+  const proof = { issue: 7, text: "Live box", command: "bash -c id" };
+  try {
+    await runStep("prove", { env: { GITHUB_OUTPUT: file, PROOFS: JSON.stringify([proof]) } });
+    const [, json] = /^results<<\S+\n(.*)\n/.exec(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(JSON.parse(json), [{ ...proof, exit: 126, output: "refused: bash is not a read-only proof program (gh, curl, dig, nslookup, host)" }]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a proof whose program is not on the runner says so", () => {
+  const before = process.env.PATH;
+  process.env.PATH = "/nonexistent";
+  try {
+    const [r] = runProofs([{ issue: 1, text: "a", command: "gh issue view 3" }]);
+    assert.equal(r.exit, 127);
+    assert.match(r.output, /gh is not installed on this runner/);
+  } finally {
+    process.env.PATH = before;
+  }
+});
+
+/**
+ * Runs the prove job's install step under bash. PATH holds only the tools the
+ * step may use and a fake curl that serves a small archive; there is no gh
+ * unless the case gives one.
+ */
+function installGh({ machine = "x86_64", sum, gh = false }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "teg-"));
+  const bin = path.join(root, "bin");
+  const exe = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  try {
+    const step = jobText("prove");
+    const install = scripts(step, "run")[0];
+    assert.ok(install, "the prove job has no install step");
+    const version = /GH_VERSION: "([\d.]+)"/.exec(step)[1];
+    fs.mkdirSync(bin);
+    for (const t of ["mktemp", "sha256sum", "tar", "gzip"]) {
+      fs.symlinkSync(spawnSync("/bin/bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim(), path.join(bin, t));
+    }
+    exe("uname", `[ "$1" = -s ] && echo Linux || echo ${machine}`);
+    if (gh) exe("gh", "echo already here");
+    const inner = path.join(root, "src", `gh_${version}_linux_${machine === "x86_64" ? "amd64" : "arm64"}`, "bin");
+    fs.mkdirSync(inner, { recursive: true });
+    fs.writeFileSync(path.join(inner, "gh"), "#!/bin/bash\necho installed\n", { mode: 0o755 });
+    const archive = path.join(root, "gh.tar.gz");
+    assert.equal(spawnSync("tar", ["-czf", archive, "-C", path.join(root, "src"), "."]).status, 0);
+    const good = spawnSync("sha256sum", [archive], { encoding: "utf8" }).stdout.split(" ")[0];
+    const log = path.join(root, "curl.log");
+    exe("curl", `echo "$@" >> "${log}"\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && /bin/cp "${archive}" "$2"; shift; done`);
+    const pathFile = path.join(root, "github_path");
+    fs.writeFileSync(pathFile, "");
+    const r = spawnSync("/bin/bash", ["-e", "-c", install], {
+      encoding: "utf8",
+      env: { PATH: bin, RUNNER_TEMP: root, GITHUB_PATH: pathFile, GH_VERSION: version,
+        SHA256_AMD64: sum || good, SHA256_ARM64: sum || good },
+    });
+    const added = fs.readFileSync(pathFile, "utf8").trim();
+    return {
+      status: r.status, out: r.stdout + r.stderr, added,
+      fetched: fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "",
+      ran: added ? spawnSync(path.join(added, "gh"), { encoding: "utf8" }).stdout : "",
+    };
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("the prove job installs the pinned gh where the runner has none", () => {
+  for (const [machine, arch] of [["x86_64", "amd64"], ["aarch64", "arm64"]]) {
+    const r = installGh({ machine });
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.fetched, new RegExp(`linux_${arch}\\.tar\\.gz`));
+    assert.equal(r.ran, "installed\n");
+  }
+});
+
+test("the prove job keeps the runner's own gh and downloads nothing", () => {
+  const r = installGh({ gh: true });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.fetched + r.added, "");
+});
+
+test("a gh archive with the wrong checksum, or an unpinned machine, stops the prove job", () => {
+  const wrong = installGh({ sum: "0".repeat(64) });
+  assert.notEqual(wrong.status, 0);
+  assert.equal(wrong.added, "");
+  const other = installGh({ machine: "riscv64" });
+  assert.notEqual(other.status, 0);
+  assert.match(other.out, /::error::.*riscv64/);
+});
+
+// --- a failed proof run is visible ---------------------------------------------
+
+const DONE = { COLLECT: "success", PROVE: "success", SETTLE: "success" };
+const BROKEN = { COLLECT: "success", PROVE: "failure", SETTLE: "skipped" };
+
+test("the first failed proof run opens one issue that links the run and names the job", async () => {
+  const c = await runStep("report", { env: BROKEN });
+  assert.equal(c.create.length, 1);
+  assert.equal(c.update.length, 0);
+  assert.match(c.create[0].body, /https:\/\/github\.com\/o\/r\/actions\/runs\/9/);
+  assert.match(c.create[0].body, /`prove`: failure/);
+  assert.doesNotMatch(c.create[0].body, /`(collect|settle)`:/);
+});
+
+test("a later failed run edits that issue, and the next run that finishes closes it", async () => {
+  const opened = (await runStep("report", { env: BROKEN })).create[0];
+  const issues = { 90: { number: 90, user: { login: BOT, type: "Bot" }, body: opened.body } };
+  const again = await runStep("report", { issues, env: { ...BROKEN, PROVE: "cancelled" } });
+  assert.equal(again.create.length + again.createComment.length, 0);
+  assert.equal(again.update.length, 1);
+  assert.equal(again.update[0].issue_number, 90);
+  assert.equal(again.update[0].state, undefined);
+  assert.match(again.update[0].body, /`prove`: cancelled/);
+  const fixed = await runStep("report", { issues, env: DONE });
+  assert.equal(fixed.create.length + fixed.createComment.length, 0);
+  assert.equal(fixed.update.length, 1);
+  assert.equal(fixed.update[0].state, "closed");
+  assert.equal(fixed.update[0].state_reason, "completed");
+});
+
+test("a finished run with no open report writes nothing, and a copy of the report is not the report", async () => {
+  const { body } = (await runStep("report", { env: BROKEN })).create[0];
+  const issues = {
+    5: { number: 5, user: { login: "someone", type: "User" }, body },
+    6: { number: 6, user: { login: BOT, type: "Bot" }, body: `quoting ${body}` },
+    8: { number: 8, user: { login: BOT, type: "Bot" }, body, pull_request: {} },
+  };
+  const c = await runStep("report", { issues, env: DONE });
+  assert.equal(c.create.length + c.update.length + c.createComment.length, 0);
+});
+
+test("the report job runs after a failed or finished proof run only, and may write issues only", () => {
+  const job = jobText("report");
+  assert.match(job, /needs: \[collect, prove, settle\]/);
+  assert.match(job, /!cancelled\(\)/);
+  assert.match(job, /contains\(needs\.\*\.result, 'failure'\)/);
+  assert.match(job, /contains\(needs\.\*\.result, 'cancelled'\)/);
+  assert.match(job, /needs\.settle\.result == 'success'/);
+  assert.match(job, /permissions:\n {6}issues: write\n {4}\S/);
+});
+
+test("two proof runs cannot both find no report and open two", () => {
+  // A scheduled run and a post-deploy run can overlap: the list and the create
+  // are one step only while a single report job runs in the repository.
+  assert.match(jobText("report"), /\n {4}concurrency:\n {6}group: ticket-evidence-report\n {6}cancel-in-progress: false\n/);
 });
 
 // --- security regressions ------------------------------------------------------

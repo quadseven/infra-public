@@ -76,6 +76,7 @@ on:
 jobs:
   freshness:
     name: PR branch has the base's CI config changes
+    # hygiene: runner-provides python3 - the caller's runner must carry it
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     concurrency:

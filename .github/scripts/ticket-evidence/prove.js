@@ -55,6 +55,8 @@ function defaultRun(command, timeoutMs) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const output = `${r.stdout || ""}${r.stderr || ""}`;
+  // The command never ran, which is not a verdict on the box: say why.
+  if (r.error && r.error.code === "ENOENT") return { exit: 127, output: `${prog} is not installed on this runner` };
   if (r.error && r.error.code === "ETIMEDOUT") return { exit: 124, output: `${output}\n(timed out after ${timeoutMs / 1000}s)` };
   return { exit: r.status === null ? 1 : r.status, output };
 }
@@ -89,4 +91,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { runProofs, proofEnv, scrub };
+module.exports = { main, runProofs, proofEnv, scrub };

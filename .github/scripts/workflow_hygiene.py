@@ -13,7 +13,8 @@ Ported canonical rules:
   Rule 12: avoid `gh` calls in jobs on an `arc-*` runner label.
 
 The local Rule 1b also rejects pinned actions labelled with an EOL Node
-major. Rules 2, 3, 4, 10 and 13 are declared skips, each with its reason in
+major. The local runner-tools rule rejects a reusable's job that calls a tool
+its caller's runner may not have. Rules 2, 3, 4, 10 and 13 are declared skips, each with its reason in
 SKIPPED_RULES below. Every canonical rule number (1 through
 CANONICAL_RULE_COUNT) is in exactly one of IMPLEMENTED_RULES and
 SKIPPED_RULES, and workflow_hygiene_test.py fails if one is in neither.
@@ -753,6 +754,71 @@ def lint_gh_on_arc(path: Path, text: str) -> list[str]:
     return errors
 
 
+# Runner tools (local rule, #273). A reusable whose `runs-on:` is an
+# expression runs on whatever its caller picks, and a self-hosted image may lack
+# a tool every hosted image has. The job then dies with exit 127, seen only by
+# the caller. So such a job sets each of these tools up in an earlier step, looks
+# for it first (`command -v gh`), or declares it for the caller to provide:
+# `# hygiene: runner-provides gh jq - <reason>`.
+#
+# Limits: a tool that a called script starts is not seen, and a setup step
+# counts even when its own `if:` can skip it.
+WORKFLOW_CALL_RE = re.compile(r"^\s+workflow_call:", re.M)
+TOOL_CALL_RE = re.compile(r"(?:^|[\s;&|(`])(node|npm|npx|jq|gh|python3?|uvx?)(?=\s|$)")
+TOOL_LOOKUP_RE = re.compile(r"\bcommand\s+-v\s+([\w-]+)")
+TOOL_DECLARED_RE = re.compile(r"#\s*hygiene:\s*runner-provides((?:\s+\w+)+)")
+SETUP_ACTION_TOOLS: dict[str, set[str]] = {
+    "actions/setup-node": {"node", "npm", "npx"},
+    "actions/setup-python": {"python", "python3"},
+    "astral-sh/setup-uv": {"uv", "uvx"},
+}
+
+
+def _missing_tools(block: list[str]):
+    """Yield (1-based line in block, tool) for the first call of each tool the
+    job neither declares nor sets up on an earlier line."""
+    provided = {
+        t
+        for b in block
+        for m in TOOL_DECLARED_RE.finditer(b)
+        for t in m.group(1).split()
+    }
+    script = dict(_run_script_lines(block))
+    for n, line in enumerate(block, 1):
+        uses = USES_RE.match(code_part(line))
+        if uses:
+            provided |= SETUP_ACTION_TOOLS.get(uses.group(1), set())
+        if n not in script:
+            continue
+        code = _mask_quoted_text(_shell_code(line))
+        provided.update(TOOL_LOOKUP_RE.findall(code))
+        for tool in TOOL_CALL_RE.findall(code):
+            if tool not in provided:
+                provided.add(tool)
+                yield n, tool
+
+
+def lint_runner_tools(path: Path, text: str) -> list[str]:
+    """Runner tools: see the comment above. Skips a workflow nobody calls and
+    a job on a fixed runner label, whose image this repo chose."""
+    if not WORKFLOW_CALL_RE.search(text):
+        return []
+    errors: list[str] = []
+    for job_name, key_line, block in _job_blocks(text.splitlines()):
+        runs_on = next((b for b in block if JOB_RUNS_ON_RE.match(b)), "")
+        if "${{" not in runs_on:
+            continue
+        errors.extend(
+            f"{path}:{key_line + n}: runner tools: job `{job_name}` calls `{tool}` on a "
+            f"runner its caller picks, and nothing sets it up - a runner without "
+            f"it stops with exit 127. Set it up in an earlier step, check "
+            f"`command -v {tool}` first, or declare it: "
+            f"`# hygiene: runner-provides {tool} - <reason>`"
+            for n, tool in _missing_tools(block)
+        )
+    return errors
+
+
 # Rule 11 - one version label per pinned action (#2828). The trailing
 # `# vN` is what a reader trusts; one SHA under two labels means one is
 # wrong. PIN_LABEL_RE reads the raw line, because code_part() strips the
@@ -862,6 +928,7 @@ def lint_file(path: Path) -> list[str]:
             errors.extend(lint_job_timeouts(path, text))
             errors.extend(lint_branch_switch_local_action(path, text))
             errors.extend(lint_gh_on_arc(path, text))
+            errors.extend(lint_runner_tools(path, text))
 
     return errors
 

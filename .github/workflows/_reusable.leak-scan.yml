@@ -222,6 +222,7 @@ on:
 jobs:
   scan:
     name: Scan diff and PR/issue text for private identifiers
+    # hygiene: runner-provides python3 gh jq - the caller's runner must carry them
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # Keyed on the caller's workflow + PR-or-issue: superseded pushes/edits to

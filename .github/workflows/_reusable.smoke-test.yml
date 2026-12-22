@@ -83,6 +83,7 @@ permissions:
 
 jobs:
   smoke:
+    # hygiene: runner-provides jq - the caller's runner must carry it
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
