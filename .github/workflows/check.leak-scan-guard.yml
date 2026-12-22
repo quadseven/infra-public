@@ -8,6 +8,10 @@ name: check · leak-scan guard
 # (an unreadable diff, a deny-list that never arrived), which no consumer
 # would ever notice. The suite pins the fail-closed paths for that reason,
 # not just the matching.
+#
+# The suite also scans every tracked file under .github/, templates/ and
+# examples/ for a private tracker ref, which is why the pull_request trigger
+# covers those trees: other repos call, fetch, sync or copy what is in them.
 
 on:
   pull_request:
@@ -17,6 +21,9 @@ on:
       - ".github/scripts/leak_scan_steps_test.py"
       - ".github/workflows/_reusable.leak-scan.yml"
       - ".github/workflows/check.leak-scan-guard.yml"
+      - ".github/**"
+      - "templates/**"
+      - "examples/**"
   push:
     branches: [main]
     paths:

@@ -285,7 +285,7 @@ templates, and the `spark_cave` Python package.
 The section `How work moves here` above is synced. These lines are where this repo differs.
 
 - Shared workflows live in this repo. Its own callers use `./` paths or a full SHA of itself; other repos pin by full SHA.
-- Leak scan: the only exception is the one bare name allowed in `self-leak-scan.yml`, which is not to grow.
+- Leak scan: the only exception is the one bare name allowed in `self-leak-scan.yml`, which is not to grow. It covers PR and issue text, not files under `.github/`, `templates/` or `examples/`: `check_private_leaks_test.py` fails on a private tracker ref there.
 - Trust gate: this repo has none, because its workflows default to GitHub-hosted runners. Private callers supply their own.
 - Other guards: this repo defines workflow hygiene, size ratchet, CI config freshness and close completeness. It runs workflow hygiene and CI config freshness on itself; size ratchet and close completeness have only their tests here.
 - Reusable workflows: `docs/reusables.md` in this repo.

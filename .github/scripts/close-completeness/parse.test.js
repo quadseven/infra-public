@@ -188,7 +188,7 @@ test("asterisk bullets are recognized the same as hyphen bullets", () => {
   assert.deepEqual(findUncheckedItems(body), ["an asterisk-style unchecked item"]);
 });
 
-// infra#3125: "nothing unchecked" is two different facts. Every criterion met
+// "Nothing unchecked" is two different facts. Every criterion met
 // and no criteria at all both used to read as a pass, so an issue written in
 // prose opted out of the guard while the guard reported success.
 

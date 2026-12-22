@@ -34,7 +34,7 @@ name: _reusable · Leak scan (PR diff + PR/issue text, or full tree)
 #
 # FULL-TREE MODE (`mode: full-tree`). A diff scan only sees what a PR adds,
 #   so an identifier already in the tree when the guard was switched on sits
-#   there unflagged forever (infra#4639: a public repo's source still named
+#   there unflagged forever (it happened: a public repo's source still named
 #   private hosts long after its PR guard went live). This mode checks out the
 #   caller's default branch and scans every tracked file and path. Meant for a
 #   weekly `schedule` (plus `workflow_dispatch`) in the caller. Any hit fails

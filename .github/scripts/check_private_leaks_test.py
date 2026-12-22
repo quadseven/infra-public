@@ -46,9 +46,12 @@ from check_private_leaks import (
     repo_ref_pattern,
     repo_url_pattern,
     scan,
+    scan_tree,
+    tree_files,
 )
 
 SCRIPT = Path(__file__).with_name("check_private_leaks.py")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 # Owner-qualified, as the reusable workflow passes the calling repo.
 RULES = build_patterns(["quadseven/infra-public"])
 
@@ -857,7 +860,6 @@ class TreeMode(unittest.TestCase):
         cwd = os.getcwd()
         os.chdir(self.repo)
         try:
-            from check_private_leaks import scan_tree
             found, _lines, _bins = scan_tree(["a.md"], RULES + deny)
         finally:
             os.chdir(cwd)
@@ -880,6 +882,28 @@ class TreeMode(unittest.TestCase):
         self._commit({"a.md": b"x\n"})
         out = self._cli("--text-file", "a.md")
         self.assertEqual(out.returncode, 2)
+
+class ConsumedFilesCarryNoTrackerRef(unittest.TestCase):
+    """Other repos call, fetch, sync or copy the files under these roots, so
+    a private tracker ref in one of them reaches every public consumer. This
+    repo's own leak scan exempts the tracker's bare name (self-leak-scan.yml);
+    here the same scanner runs over the files with only this repo allowed."""
+
+    ROOTS = (".github/", "templates/", "examples/")
+
+    def test_no_tracker_ref_in_a_consumed_file(self):
+        cwd = os.getcwd()
+        os.chdir(REPO_ROOT)
+        try:
+            paths = [p for p in tree_files() if p.startswith(self.ROOTS)]
+            found, _lines, _bins = scan_tree(paths, RULES)
+        finally:
+            os.chdir(cwd)
+        # A renamed root would drop out of the scan and still read as clean.
+        for root in self.ROOTS:
+            self.assertTrue(any(p.startswith(root) for p in paths), root)
+        self.assertEqual(found, [], "\n" + "\n".join(found))
+
 
 class PersonalData(unittest.TestCase):
     """Synthetic values only. Every fixture address here is invented, so the

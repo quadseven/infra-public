@@ -3,7 +3,7 @@
 // Runs the REAL inline github-script step of check.issue-close-completeness.yml
 // against fake github/context/core objects, so a branch that reopens, notes or
 // allows a close is proven by what it does to the issue, not by reading the
-// YAML (infra#3125: the no-criteria branch did not exist, and the guard
+// YAML (the no-criteria branch did not exist, and the guard
 // reported success over an issue it had examined nothing in).
 //
 // Node stdlib only. Run: node --test .github/scripts/close-completeness/

@@ -1,7 +1,7 @@
 name: sync.public-repo-docs
 
-# Thin caller for the reusable public-repo AGENTS.md/CLAUDE.md sync
-# (infra#2953). Keeps this repo's copies in sync with the canonical ones at
+# Thin caller for the reusable public-repo AGENTS.md/CLAUDE.md sync.
+# Keeps this repo's copies in sync with the canonical ones at
 # quadseven/infra-public/templates/public-repo/ - see that workflow's own
 # comments for the full mechanism.
 

@@ -605,7 +605,7 @@ def _injection_error(path: Path, n: int, expr: str) -> str:
     )
 
 
-# Rule 8 - working-tree branch switch before a local action (#1850). A
+# Rule 8 - working-tree branch switch before a local action. A
 # path-scoped `git checkout <ref> -- <path>` only copies files out and is
 # FINE; a bare `git checkout <branch>` / `git switch <branch>` replaces the
 # whole tree. Returning via an explicit sha, `-`, or `@{-1}` restores it.
@@ -655,12 +655,12 @@ def lint_branch_switch_local_action(path: Path, text: str) -> list[str]:
                 f"the action is gone and this step fails with \"Can't find "
                 f"'action.yml'\". Capture ORIG_SHA=$(git rev-parse HEAD) "
                 f'before the switch and `git checkout "$ORIG_SHA"` after '
-                f"committing (#1850)"
+                f"committing"
             )
     return errors
 
 
-# Rule 12 - no `gh` CLI in a job on the arc pool (#3896). A real call is `gh`
+# Rule 12 - no `gh` CLI in a job on the arc pool. A real call is `gh`
 # followed by a subcommand, at the start of a command: `ghcr.io`, `ghost` and
 # `gh` inside a comment are not calls.
 GH_CALL_RE = re.compile(
@@ -819,7 +819,7 @@ def lint_runner_tools(path: Path, text: str) -> list[str]:
     return errors
 
 
-# Rule 11 - one version label per pinned action (#2828). The trailing
+# Rule 11 - one version label per pinned action. The trailing
 # `# vN` is what a reader trusts; one SHA under two labels means one is
 # wrong. PIN_LABEL_RE reads the raw line, because code_part() strips the
 # very comment it needs.
@@ -862,7 +862,7 @@ def lint_pin_labels(files: list[Path]) -> tuple[list[str], str]:
         + "; ".join(
             f"`# {lab}` at {', '.join(where)}" for lab, where in sorted(labels.items())
         )
-        + ") - at least one is wrong; label every site with the release this SHA is (#2828)"
+        + ") - at least one is wrong; label every site with the release this SHA is"
         for pin, labels in sorted(sites.items())
         if len(labels) > 1
     ]
@@ -870,7 +870,7 @@ def lint_pin_labels(files: list[Path]) -> tuple[list[str], str]:
         errors.append(
             f"Rule 11: pin-label check: {len(unreadable)} labelled pin(s) the matcher cannot read, so a "
             f"conflict there would be missed: {', '.join(unreadable)} - write them as "
-            f"`uses: owner/action@<sha>  # vN` (#2828)"
+            f"`uses: owner/action@<sha>  # vN`"
         )
     conflicting = sum(len(labels) > 1 for labels in sites.values())
     return errors, (
