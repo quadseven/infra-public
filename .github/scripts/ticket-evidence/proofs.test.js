@@ -8,11 +8,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const E = require("./evidence.js");
-const { runProofs, proofEnv, scrub } = require("./prove.js");
+const { runProofs, defaultRun, defaultLookup, isPublicIp, prepareCurlArgs, proofEnv, scrub } = require("./prove.js");
 
 const BOT = E.WORKFLOW_LOGIN;
 const TICKET = "## Acceptance criteria\n\n- [x] Code box\n- [ ] Live box\n- [ ] Prose box\n";
@@ -469,7 +470,7 @@ test("commandShape validates gh, curl, DNS flags and keeps refusal messages exac
     "gh api --method GET repos/o/r/issues",
     "gh api --method=GET repos/o/r/issues",
     "gh api -XGET repos/o/r/issues",
-    "curl --silent --show-error --fail --location --head --compressed --connect-timeout 5 -m 10 https://example.com/ok",
+    "curl --silent --show-error --fail --head --compressed --connect-timeout 5 -m 10 https://example.com/ok",
     "nslookup example.com",
     "host example.com",
   ]) {
@@ -489,6 +490,8 @@ test("commandShape validates gh, curl, DNS flags and keeps refusal messages exac
     ["curl -fsS https://example.com/a https://example.com/b", "curl takes exactly one http(s) URL"],
     ["curl -fsS", "curl takes exactly one http(s) URL"],
     ["curl -fsX https://example.com/", "curl flag -fsX is not read-only"],
+    ["curl -fsSL https://example.com/", "curl flag -fsSL is not read-only"],
+    ["curl --location https://example.com/", "curl argument --location is not allowed"],
     ["curl ftp://example.com/", "curl argument ftp://example.com/ is not allowed"],
     ["dig -k /tmp/key example.com", "dig may not read files"],
     ["host -f /tmp/hosts", "host may not read files"],
@@ -499,5 +502,190 @@ test("commandShape validates gh, curl, DNS flags and keeps refusal messages exac
     const res = E.commandShape(cmd);
     assert.equal(res.ok, false, cmd);
     assert.equal(res.why, expectedWhy, cmd);
+  }
+});
+
+test("curl proof validation refuses redirect flags, credentials, IP literals, and internal hosts", () => {
+  const refused = [
+    // Redirect flags
+    ["curl -L https://example.com/health", /not read-only/],
+    ["curl -fsSL https://example.com/health", /not read-only/],
+    ["curl --location https://example.com/health", /not allowed/],
+    ["curl --location-trusted https://example.com/health", /not allowed/],
+    // Embedded credentials
+    ["curl -fsS https://user:pass@example.com/health", /credentials/],
+    ["curl -fsS https://user@example.com/health", /credentials/],
+    ["curl -fsS https://@example.com/health", /credentials/],
+    // IP literals: IPv4, RFC1918, metadata, CGNAT, decimal, hex, octal, shorthand, IPv6, IPv4-mapped IPv6
+    ["curl -fsS http://127.0.0.1/health", /IP literal/],
+    ["curl -fsS http://127.0.0.1./health", /IP literal/],
+    ["curl -fsS http://10.0.0.1/health", /IP literal/], // leak-guard-allow: fixture
+    ["curl -fsS http://172.16.0.1/health", /IP literal/], // leak-guard-allow: fixture
+    ["curl -fsS http://192.168.1.1/health", /IP literal/], // leak-guard-allow: fixture
+    ["curl -fsS http://169.254.169.254/latest/meta-data/", /IP literal/],
+    ["curl -fsS http://100.64.0.1/health", /IP literal/], // leak-guard-allow: fixture
+    ["curl -fsS http://198.51.100.10/health", /IP literal/],
+    ["curl -fsS http://2130706433/health", /IP literal/],
+    ["curl -fsS http://0x7f000001/health", /IP literal/],
+    ["curl -fsS http://0177.0.0.1/health", /IP literal/],
+    ["curl -fsS http://127.1/health", /IP literal/],
+    ['curl -fsS "http://[::1]/health"', /IP literal/],
+    ['curl -fsS "http://[fe80::1]/health"', /IP literal/],
+    ['curl -fsS "http://[::ffff:127.0.0.1]/health"', /IP literal/],
+    // Internal hostnames and suffixes
+    ["curl -fsS http://localhost/health", /internal host/],
+    ["curl -fsS http://localhost./health", /internal host/],
+    ["curl -fsS http://app.localhost/health", /internal host/],
+    ["curl -fsS http://printer.local/health", /internal host/],
+    ["curl -fsS http://metadata.google.internal/computeMetadata/v1/", /internal host/],
+    ["curl -fsS http://api.default.svc/health", /internal host/],
+    ["curl -fsS http://api.default.svc.cluster.local/health", /internal host/],
+    ["curl -fsS http://node.example.ts.net/health", /internal host/],
+    ["curl -fsS http://router.home.arpa/health", /internal host/],
+    ["curl -fsS http://metadata/health", /internal host/],
+  ];
+  for (const [cmd, pattern] of refused) {
+    const res = E.commandShape(cmd);
+    assert.equal(res.ok, false, cmd);
+    assert.match(res.why, pattern, cmd);
+  }
+});
+
+test("isPublicIp rejects loopback, private, link-local, CGNAT, unspecified, and IPv4-mapped IPv6 ranges", () => {
+  const nonPublic = [
+    "0.0.0.0",
+    "0.1.2.3",
+    "127.0.0.1",
+    "127.255.255.254",
+    "10.0.0.1", // leak-guard-allow: fixture
+    "172.16.0.1", // leak-guard-allow: fixture
+    "172.31.255.254", // leak-guard-allow: fixture
+    "192.168.0.1", // leak-guard-allow: fixture
+    "169.254.169.254",
+    "100.64.0.1", // leak-guard-allow: fixture
+    "100.127.255.254", // leak-guard-allow: fixture
+    "224.0.0.1",
+    "255.255.255.255",
+    "::",
+    "::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fe80::1",
+    "fe80::1%eth0",
+    "ff02::1",
+    "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "::ffff:169.254.169.254",
+    "::ffff:10.0.0.1", // leak-guard-allow: fixture
+    "::ffff:100.64.0.1", // leak-guard-allow: fixture
+    "64:ff9b::127.0.0.1",
+    "",
+    "not-an-ip",
+  ];
+  for (const ip of nonPublic) {
+    assert.equal(isPublicIp(ip), false, `expected non-public: ${ip}`);
+  }
+
+  const pub = [
+    "198.51.100.10",
+    "203.0.113.42",
+    "93.184.216.34",
+    "2001:db8::1",
+    "2606:2800:220:1:248:1893:25c8:1946",
+    "::ffff:198.51.100.10",
+  ];
+  for (const ip of pub) {
+    assert.equal(isPublicIp(ip), true, `expected public: ${ip}`);
+  }
+});
+
+test("prove pins curl with --proto, --max-redirs, and --resolve and refuses non-public DNS answers", () => {
+  // Default HTTPS port 443 with IPv4
+  const calls = [];
+  const fakeSpawn = (prog, args) => { calls.push({ prog, args }); return { status: 0, stdout: "ok\n", stderr: "" }; };
+  const okHttps = defaultRun("curl -fsS --max-time 10 https://example.com/health", 5000, {
+    lookup: () => ({ ok: true, addresses: ["198.51.100.10"] }),
+    spawn: fakeSpawn,
+  });
+  assert.equal(okHttps.exit, 0);
+  assert.deepEqual(calls[0], {
+    prog: "curl",
+    args: [
+      "--proto", "=http,https",
+      "--max-redirs", "0",
+      "--resolve", "example.com:443:198.51.100.10",
+      "-fsS", "--max-time", "10", "https://example.com/health",
+    ],
+  });
+
+  // Default HTTP port 80 with IPv6 bracketed literal
+  const pinnedV6 = prepareCurlArgs(["-fsS", "http://example.com/health"], () => ({
+    ok: true,
+    addresses: ["2001:db8::1"],
+  }));
+  assert.equal(pinnedV6.ok, true);
+  assert.equal(pinnedV6.args[5], "example.com:80:[2001:db8::1]");
+
+  // Explicit port with multiple verified public addresses
+  const pinnedMulti = prepareCurlArgs(["-fsS", "https://example.com:8443/health"], () => ({
+    ok: true,
+    addresses: ["198.51.100.10", "2001:db8::1"],
+  }));
+  assert.equal(pinnedMulti.ok, true);
+  assert.equal(pinnedMulti.args[5], "example.com:8443:198.51.100.10,[2001:db8::1]");
+
+  // Refuses when any resolved address is non-public (including mixed public + private)
+  const blockedLookups = [
+    () => ({ ok: true, addresses: ["127.0.0.1"] }),
+    () => ({ ok: true, addresses: ["169.254.169.254"] }),
+    () => ({ ok: true, addresses: ["10.0.0.5"] }), // leak-guard-allow: fixture
+    () => ({ ok: true, addresses: ["100.64.1.2"] }), // leak-guard-allow: fixture
+    () => ({ ok: true, addresses: ["::ffff:127.0.0.1"] }),
+    () => ({ ok: true, addresses: ["198.51.100.10", "192.168.1.1"] }), // leak-guard-allow: fixture
+    () => ({ ok: true, addresses: [] }),
+    () => ({ ok: false, why: "ENOTFOUND" }),
+  ];
+  for (const lookup of blockedLookups) {
+    let spawned = false;
+    const r = defaultRun("curl -fsS https://example.com/health", 5000, {
+      lookup,
+      spawn: () => { spawned = true; return { status: 0, stdout: "", stderr: "" }; },
+    });
+    assert.equal(r.exit, 126);
+    assert.equal(spawned, false);
+    assert.match(r.output, /^refused:/);
+  }
+});
+
+test("defaultLookup resolves localhost to a non-public address", () => {
+  const res = defaultLookup("localhost", 5000);
+  assert.equal(res.ok, true);
+  assert.ok(res.addresses.length > 0);
+  assert.equal(res.addresses.every((ip) => isPublicIp(ip)), false);
+});
+
+test("runProofs refuses direct loopback URLs and -L redirects without hitting a local listener", async () => {
+  let hits = 0;
+  const server = http.createServer((req, res) => {
+    hits++;
+    res.writeHead(200);
+    res.end("canary");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const directCmd = `curl -fsS http://127.0.0.1:${port}/internal-canary`;
+    const redirectCmd = `curl -fsSL http://127.0.0.1:${port}/redirect`;
+    assert.equal(E.commandShape(directCmd).ok, false);
+    assert.equal(E.commandShape(redirectCmd).ok, false);
+    const results = runProofs([
+      { issue: 1, text: "Direct", command: directCmd },
+      { issue: 1, text: "Redirect", command: redirectCmd },
+    ]);
+    assert.equal(results[0].exit, 126);
+    assert.equal(results[1].exit, 126);
+    assert.equal(hits, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });
