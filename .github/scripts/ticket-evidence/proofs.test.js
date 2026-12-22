@@ -702,8 +702,14 @@ test("gh jq filter validation allows field access and refuses env/input primitiv
     "gh pr list --json number -q '.[].number'",
     "gh run list --json status --jq '.[0].status'",
     "gh release view v1 --json tagName -q .tagName",
+    "gh release list --json tagName --jq 'getpath([\"a\"])'",
   ]) {
     assert.ok(E.commandShape(cmd).ok, cmd);
+  }
+
+  // $ENV and $__loc__ are not in GH_JQ_DENY because every "$" is refused before it.
+  for (const cmd of ["gh api repos/o/r --jq '$ENV.GH_TOKEN'", "gh api repos/o/r --jq '$__loc__'"]) {
+    assert.equal(E.commandShape(cmd).why, "shell syntax is not run", cmd);
   }
 
   const denied = [
@@ -718,7 +724,6 @@ test("gh jq filter validation allows field access and refuses env/input primitiv
     ["gh issue view 1 --json title -q env", "gh jq filter may not read environment or input streams"],
     ["gh pr view 1 --json title --jq 'inputs'", "gh jq filter may not read environment or input streams"],
     ["gh run view 1 --json status --jq 'input'", "gh jq filter may not read environment or input streams"],
-    ["gh release list --json tagName --jq 'getpath([\"a\"])'", "gh jq filter may not read environment or input streams"],
     ["gh api repos/o/r --jq input_filename", "gh jq filter may not read environment or input streams"],
     ["gh api repos/o/r --jq", "gh --jq needs a jq filter expression"],
     ["gh api repos/o/r -q", "gh -q needs a jq filter expression"],
