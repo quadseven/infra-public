@@ -26,7 +26,7 @@ const record = (pending, kind = "refs", login = BOT, type = "Bot") => ({
 
 test("a recorded proof round-trips through the workflow's own comment", () => {
   const { kind, proofs } = E.readPending([record(PENDING)], BOT);
-  assert.equal(kind, "refs");
+  assert.equal(kind, "proven", "a record from a Refs link still lets the proof run close");
   assert.deepEqual(proofs, PENDING);
 });
 
@@ -147,6 +147,19 @@ test("settle ticks a passing proof with its output and closes when no box is lef
   assert.match(c.createComment[0].body, /Evidence: `echo healthy` exited 0 after deploy: healthy/);
   assert.equal(c.removeLabel.length, 1);
   assert.deepEqual(c.update[1], { owner: "o", repo: "r", issue_number: 7, state: "closed", state_reason: "completed" });
+});
+
+test("a proof recorded by a merged Refs pull request closes the ticket once it is proven", async () => {
+  // The record is the one the engine writes for a Refs link, read back by settle.
+  const kind = E.parseLinks("Refs #7", "o/r")[0].kind;
+  assert.equal(E.closeDecision({ kind, body: "- [x] Live box\n" }).close, false, "the merge itself does not close");
+  const results = [{ issue: 7, text: "Live box", command: "echo healthy", exit: 0, output: "healthy\n" }];
+  const c = await runStep(SETTLE, {
+    issues: { 7: ticket("## Acceptance criteria\n\n- [x] Code box\n- [ ] Live box\n") },
+    comments: { 7: [record(PENDING, kind)] }, env: { RESULTS: JSON.stringify(results) },
+  });
+  assert.equal(c.update.length, 2);
+  assert.equal(c.update[1].state, "closed");
 });
 
 test("settle comments a failing proof once and leaves the ticket open", async () => {

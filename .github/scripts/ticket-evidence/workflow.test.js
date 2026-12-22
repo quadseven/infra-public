@@ -80,8 +80,60 @@ const merged = (body, extra = {}) => ({
 const BOTH = "#7\n- [x] Box one\n  Evidence: test_one passed\n- [x] Box two\n  Evidence: test_two passed";
 const section = (s, link = "Refs #7") => `## Ticket evidence\n\n${s}\n\n## Dependencies\n\n${link}\n`;
 
-test("a merged Refs pull request ticks every box, comments once and closes", async () => {
+const ONE = "#7\n- [x] Box one\n  Evidence: test_one passed";
+const closedByMerge = (extra = {}) => ticket({ state: "closed", state_reason: "completed", ...extra });
+
+test("a merged Refs pull request that quotes some boxes ticks exactly those and leaves the ticket open", async () => {
+  const c = await run(merged(section(ONE)), { issues: { 7: ticket() } });
+  assert.deepEqual(c.update, [{ owner: "o", repo: "r", issue_number: 7, body: TICKET_BODY.replace("[ ] Box one", "[x] Box one") }]);
+  assert.match(c.createComment[0].body, /Left open: a Refs link only ticks\./);
+});
+
+test("a merged Refs pull request that quotes every box ticks them all and leaves the ticket open", async () => {
   const c = await run(merged(section(BOTH)), { issues: { 7: ticket() } });
+  assert.deepEqual(c.update, [{ owner: "o", repo: "r", issue_number: 7, body: TICKET_BODY.replaceAll("[ ]", "[x]") }]);
+  assert.equal(c.createComment.length, 1);
+  assert.match(c.createComment[0].body, /Left open: a Refs link only ticks\./);
+});
+
+test("a merged Refs pull request that quotes a box the ticket does not have ticks nothing for it and names it", async () => {
+  const c = await run(merged(section("#7\n- [x] Box three\n  Evidence: test_three passed")), { issues: { 7: ticket() } });
+  assert.equal(c.update.length, 0);
+  assert.match(c.createComment[0].body, /Box three: no ticket box has this exact text/);
+});
+
+test("a merged Closes pull request with one box left open ticks its quote and does not close", async () => {
+  const body = TICKET_BODY.replace("[ ] Box one", "[x] Box one");
+  const open = await run(merged(section(ONE, "Closes #7")), { issues: { 7: ticket() } });
+  assert.deepEqual(open.update, [{ owner: "o", repo: "r", issue_number: 7, body }]);
+  assert.match(open.createComment[0].body, /Left open: 1 box\(es\) are still open\./);
+  // GitHub closed it first: the tick still lands, and the comment does not call it open.
+  const closed = await run(merged(section(ONE, "Closes #7")), { issues: { 7: closedByMerge() } });
+  assert.deepEqual(closed.update, [{ owner: "o", repo: "r", issue_number: 7, body }]);
+  assert.match(closed.createComment[0].body, /Not closed by this evidence: 1 box\(es\) are still open\./);
+});
+
+test("a merged Closes pull request ticks a ticket GitHub closed first and leaves it completed", async () => {
+  const c = await run(merged(section(BOTH, "Closes #7")), { issues: { 7: closedByMerge() } });
+  assert.equal(c.update.length, 2);
+  assert.equal(c.update[0].body, TICKET_BODY.replaceAll("[ ]", "[x]"));
+  assert.deepEqual(c.update[1], { owner: "o", repo: "r", issue_number: 7, state: "closed", state_reason: "completed" });
+});
+
+test("a closed ticket is left alone: closed as not planned, linked by Refs, or already fully ticked", async () => {
+  const cases = [
+    ["Closes #7", closedByMerge({ state_reason: "not_planned" })],
+    ["Refs #7", closedByMerge()],
+    ["Closes #7", closedByMerge({ body: TICKET_BODY.replaceAll("[ ]", "[x]") })],
+  ];
+  for (const [link, issue] of cases) {
+    const c = await run(merged(section(BOTH, link)), { issues: { 7: issue } });
+    assert.equal(c.update.length + c.createComment.length, 0, `${link} ${issue.state_reason}`);
+  }
+});
+
+test("a merged Closes pull request ticks every box, comments once and closes", async () => {
+  const c = await run(merged(section(BOTH, "Closes #7")), { issues: { 7: ticket() } });
   assert.equal(c.update.length, 2);
   assert.match(c.update[0].body, /- \[x\] Box one\n- \[x\] Box two/);
   assert.deepEqual(c.update[1], { owner: "o", repo: "r", issue_number: 7, state: "closed", state_reason: "completed" });
@@ -101,7 +153,7 @@ test("an unmerged pull request does nothing", async () => {
 });
 
 test("open sub-issues keep the ticket open after ticking", async () => {
-  const c = await run(merged(section(BOTH)), { issues: { 7: ticket({ sub_issues_summary: { total: 3, completed: 1 } }) } });
+  const c = await run(merged(section(BOTH, "Closes #7")), { issues: { 7: ticket({ sub_issues_summary: { total: 3, completed: 1 } }) } });
   assert.equal(c.update.length, 1);
   assert.match(c.createComment[0].body, /2 sub-issue\(s\) are still open/);
 });

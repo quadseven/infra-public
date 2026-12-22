@@ -8,10 +8,12 @@ name: _reusable · ticket evidence
 # - an issue comment that opens with `## Ticket evidence`, from an author the
 #   caller allows (a repository member, or a fleet App bot it names).
 #
-# A box ticks only on an exact quote with evidence. `Part of` only ticks;
-# `Refs` and closing keywords may close. Open sub-issues and hold labels keep
-# a ticket open. The close-completeness guard stays as the backstop: a close
-# made here is one its parser lets stand.
+# A box ticks only on an exact quote with evidence. At a merge, `Refs` and
+# `Part of` only tick; a closing keyword closes, and only when every box ends
+# ticked. An evidence comment, or a proof run that proves the last box, may
+# also close. Open sub-issues and hold labels keep a ticket open. The
+# close-completeness guard stays as the backstop: a close made here is one its
+# parser lets stand.
 #
 # Live boxes are run, not waited on. An unticked quote with a `Proof:` line
 # whose first code span is a command (`Proof: \`curl -fsS ...\``) is recorded
@@ -137,7 +139,7 @@ jobs:
               // A comment applies to the ticket it sits on, nothing else.
               groups = E.parseEvidence(c.body, `${owner}/${repo}`, p.issue.number)
                 .filter((g) => g.repo.toLowerCase() === self && g.number === p.issue.number);
-              kinds = new Map([[`${self}#${p.issue.number}`, "refs"]]);
+              kinds = new Map([[`${self}#${p.issue.number}`, "proven"]]);
               source = `evidence comment ${c.html_url} by ${c.user && c.user.login}`;
               postComment = false;
             } else {
@@ -155,33 +157,38 @@ jobs:
               }
               const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: g.number });
               if (issue.pull_request) { core.info(`${key} is a pull request: skipped`); continue; }
-              if (issue.state !== "open") { core.info(`${key} is already closed: skipped`); continue; }
               // A ticket the section names but the body never links only ticks.
               const kind = kinds.get(key) || "part-of";
+              // GitHub closes a closing keyword's ticket before this step runs.
+              const at = { kind, state: issue.state, stateReason: issue.state_reason };
+              if (!E.mayApply(at)) { core.info(`${key} is already closed: skipped`); continue; }
               const result = E.applyEvidence(issue.body || "", g.items, { allowProofs });
               if (result.ticked.length) {
                 await github.rest.issues.update({ owner, repo, issue_number: g.number, body: result.body });
               }
               const summary = issue.sub_issues_summary || {};
               const decision = E.closeDecision({
-                kind,
+                ...at,
                 body: result.body,
                 labels: (issue.labels || []).map((l) => l.name || ""),
                 openSubIssues: Math.max(0, (summary.total || 0) - (summary.completed || 0)),
-                state: issue.state,
               });
+              const news = result.ticked.length || result.refused.length || result.pending.length;
+              if (issue.state !== "open" && !news) { core.info(`${key} is closed and nothing changes: skipped`); continue; }
               // A comment source is its own record; it gets a reply only when
               // something it quoted did not tick, or when it left a proof to
               // run, which only a workflow-identity comment may record.
               if (postComment || result.refused.length || result.pending.length) {
                 await github.rest.issues.createComment({
                   owner, repo, issue_number: g.number,
-                  body: E.evidenceComment({ source, result, decision, kind }),
+                  body: E.evidenceComment({ source, result, decision, kind, state: issue.state }),
                 });
               }
               if (result.pending.length && !(issue.labels || []).some((l) => l.name === E.PROOF_LABEL)) {
                 await github.rest.issues.addLabels({ owner, repo, issue_number: g.number, labels: [E.PROOF_LABEL] });
               }
+              // Sent for a closed ticket too: the guard may have reopened it
+              // since the read above.
               if (decision.close) {
                 await github.rest.issues.update({
                   owner, repo, issue_number: g.number, state: "closed", state_reason: "completed",
