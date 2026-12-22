@@ -219,6 +219,27 @@ PLACEHOLDER_TOKENS = ("<", ">", "*", "...", "{", "}", "$", "?", "|", "@", ":", "
 ISSUE_REF_RE = re.compile(r"#(?:\d+|N)\b")
 CIDR_RE = re.compile(r"^\d+(?:\.\d+){3}/\d+$")
 THIS_REPO_SLUG = "quadseven/infra-public"
+PATH_FILE_EXTENSIONS = frozenset(
+    {
+        ".cfg",
+        ".conf",
+        ".go",
+        ".hcl",
+        ".ini",
+        ".js",
+        ".json",
+        ".md",
+        ".mk",
+        ".py",
+        ".sh",
+        ".tf",
+        ".toml",
+        ".ts",
+        ".txt",
+        ".yaml",
+        ".yml",
+    }
+)
 
 
 def discover_active_docs(root: Path = ROOT) -> list[Path]:
@@ -289,6 +310,19 @@ def _is_other_repo_span(line: str, end_pos: int) -> bool:
     return qualifier is not None and qualifier.group(1).lower() != THIS_REPO_SLUG
 
 
+def _looks_like_repo_path(cleaned: str) -> bool:
+    """Return True if a slash token looks like a repo-root path even if its top dir is absent."""
+    target = _strip_fragment(cleaned)
+    if not target:
+        return False
+    first = target.split("/", 1)[0]
+    if first.startswith(".") and len(first) > 1:
+        return True
+    if target.count("/") >= 2:
+        return True
+    return Path(target).suffix.lower() in PATH_FILE_EXTENSIONS
+
+
 def _classify_backtick_token(
     token: str,
     top_dirs: frozenset[str],
@@ -305,7 +339,7 @@ def _classify_backtick_token(
     if "/" not in cleaned:
         return None
     first = cleaned.split("/", 1)[0]
-    if first in top_dirs:
+    if first in top_dirs or _looks_like_repo_path(cleaned):
         return False
     return None
 
@@ -417,6 +451,22 @@ class ActiveDocsPathAndLinkTest(unittest.TestCase):
             errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
             self.assertEqual(len(errors), 1)
             self.assertIn("docs/does-not-exist.md", errors[0])
+
+    def test_dead_backticked_path_under_nonexistent_top_dir_fails(self) -> None:
+        """Dead backticked paths under nonexistent top-level dirs fail validation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "README.md"
+            text = (
+                "See `nonexistent/file.md`, `.missing/config`, and `foo/bar/baz`.\n"
+                "Non-path tokens `owner/repo`, `CI/CD`, and `read/write` are skipped.\n"
+            )
+            doc.write_text(text, encoding="utf-8")
+            errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("nonexistent/file.md" in e for e in errors))
+            self.assertTrue(any(".missing/config" in e for e in errors))
+            self.assertTrue(any("foo/bar/baz" in e for e in errors))
 
     def test_broken_relative_parent_link_fails(self) -> None:
         """Broken relative ./ and ../ paths fail in both backticks and markdown links."""
