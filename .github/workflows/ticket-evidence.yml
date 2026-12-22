@@ -408,6 +408,11 @@ jobs:
       contains(needs.*.result, 'cancelled') || needs.settle.result == 'success')
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 5
+    # A scheduled run and a post-deploy run can overlap. One report at a time,
+    # so both cannot find no open issue and each open one.
+    concurrency:
+      group: ticket-evidence-report
+      cancel-in-progress: false
     permissions:
       issues: write
     steps:

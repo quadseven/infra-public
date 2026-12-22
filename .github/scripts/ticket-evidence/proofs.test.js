@@ -357,6 +357,12 @@ test("the report job runs after a failed or finished proof run only, and may wri
   assert.match(job, /permissions:\n {6}issues: write\n {4}\S/);
 });
 
+test("two proof runs cannot both find no report and open two", () => {
+  // A scheduled run and a post-deploy run can overlap: the list and the create
+  // are one step only while a single report job runs in the repository.
+  assert.match(jobText("report"), /\n {4}concurrency:\n {6}group: ticket-evidence-report\n {6}cancel-in-progress: false\n/);
+});
+
 // --- security regressions ------------------------------------------------------
 
 test("an allowed App name matches only a Bot account with the exact [bot] login", () => {
