@@ -14,8 +14,11 @@ Run: python3 .github/scripts/readme_standard_test.py
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 import check_private_leaks
@@ -191,6 +194,213 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
                     self.assertEqual(unexpected, [], f"unexpected org repo ref: {line}")
 
 
+EXCLUDED_DOC_DIRS = frozenset(
+    {
+        ".git",
+        ".pytest_cache",
+        ".venv",
+        "__pycache__",
+        "archived",
+        "node_modules",
+    }
+)
+
+# Consumer-side destination paths shown in adoption guides (not files in this repo).
+CONSUMER_DESTINATION_PATHS: dict[str, frozenset[str]] = {
+    "examples/aggregate-gate/README.md": frozenset({".github/workflows/ci-gate.yml"}),
+}
+
+FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+BACKTICK_SPAN_RE = re.compile(r"`([^`]+)`")
+OTHER_REPO_QUALIFIER_RE = re.compile(r"^\s+in\s+`([a-z0-9._-]+/[a-z0-9._-]+)`", re.I)
+EXTERNAL_SCHEMES = ("http://", "https://", "mailto:")
+PLACEHOLDER_TOKENS = ("<", ">", "*", "...", "{", "}", "$", "?", "|", "@", ":", "\\")
+ISSUE_REF_RE = re.compile(r"#(?:\d+|N)\b")
+CIDR_RE = re.compile(r"^\d+(?:\.\d+){3}/\d+$")
+THIS_REPO_SLUG = "quadseven/infra-public"
+PATH_FILE_EXTENSIONS = frozenset(
+    {
+        ".cfg",
+        ".conf",
+        ".go",
+        ".hcl",
+        ".ini",
+        ".js",
+        ".json",
+        ".md",
+        ".mk",
+        ".py",
+        ".sh",
+        ".tf",
+        ".toml",
+        ".ts",
+        ".txt",
+        ".yaml",
+        ".yml",
+    }
+)
+
+
+def discover_active_docs(root: Path = ROOT) -> list[Path]:
+    """Return sorted active README*.md and AGENTS.md files under root."""
+    docs: list[Path] = []
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DOC_DIRS)
+        base = Path(current)
+        for name in filenames:
+            if name == "AGENTS.md" or (name.startswith("README") and name.endswith(".md")):
+                docs.append(base / name)
+    return sorted(docs)
+
+
+def iter_prose_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield (line_number, line) outside fenced code blocks."""
+    fence: tuple[str, int] | None = None
+    for line_no, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        match = FENCE_RE.match(stripped)
+        if match:
+            char = match.group(1)[0]
+            length = len(match.group(1))
+            if fence is None:
+                fence = (char, length)
+                continue
+            if fence[0] == char and length >= fence[1] and set(stripped) == {char}:
+                fence = None
+                continue
+        if fence is None:
+            yield line_no, line
+
+
+def _is_external_or_placeholder(raw: str) -> bool:
+    """Return True if raw is an external URL, pure anchor, or template placeholder."""
+    if not raw or raw.startswith("#") or raw.startswith(EXTERNAL_SCHEMES):
+        return True
+    return any(token in raw for token in PLACEHOLDER_TOKENS)
+
+
+def _strip_fragment(raw: str) -> str:
+    """Drop #anchor and ?query suffixes from a path or link target."""
+    return raw.split("#", 1)[0].split("?", 1)[0]
+
+
+def _resolve_within_root(base_dir: Path, raw_target: str, root: Path) -> Path | None:
+    """Resolve raw_target against base_dir and verify it exists inside root."""
+    target = _strip_fragment(raw_target)
+    if not target:
+        return None
+    root_resolved = root.resolve()
+    resolved = (base_dir / target).resolve()
+    if not resolved.is_relative_to(root_resolved) or not resolved.exists():
+        return None
+    return resolved
+
+
+def _top_level_dirs(root: Path) -> frozenset[str]:
+    """Return top-level directory names under root, excluding ignored dirs."""
+    return frozenset(
+        entry.name for entry in root.iterdir() if entry.is_dir() and entry.name not in EXCLUDED_DOC_DIRS
+    )
+
+
+def _is_other_repo_span(line: str, end_pos: int) -> bool:
+    """Return True when a backticked span is immediately qualified with another repo."""
+    qualifier = OTHER_REPO_QUALIFIER_RE.match(line[end_pos:])
+    return qualifier is not None and qualifier.group(1).lower() != THIS_REPO_SLUG
+
+
+def _looks_like_repo_path(cleaned: str) -> bool:
+    """Return True if a slash token looks like a repo-root path even if its top dir is absent."""
+    target = _strip_fragment(cleaned)
+    if not target:
+        return False
+    first = target.split("/", 1)[0]
+    if first.startswith(".") and len(first) > 1:
+        return True
+    if target.count("/") >= 2:
+        return True
+    return Path(target).suffix.lower() in PATH_FILE_EXTENSIONS
+
+
+def _classify_backtick_token(
+    token: str,
+    top_dirs: frozenset[str],
+    allowed: frozenset[str],
+) -> bool | None:
+    """Return True for a relative path, False for a repo-root path, or None to skip."""
+    cleaned = token.strip("'\",;")
+    if not cleaned or cleaned in allowed or _is_external_or_placeholder(cleaned):
+        return None
+    if cleaned.startswith("/") or CIDR_RE.match(cleaned) or ISSUE_REF_RE.search(cleaned):
+        return None
+    if cleaned.startswith(("./", "../")):
+        return True
+    if "/" not in cleaned:
+        return None
+    first = cleaned.split("/", 1)[0]
+    if first in top_dirs or _looks_like_repo_path(cleaned):
+        return False
+    return None
+
+
+def _check_markdown_links(doc_path: Path, line_no: int, line: str, root: Path) -> list[str]:
+    """Validate local [label](target) markdown links on one prose line."""
+    errors: list[str] = []
+    rel_doc = doc_path.relative_to(root).as_posix()
+    for match in MARKDOWN_LINK_RE.finditer(line):
+        raw = match.group(1)
+        if _is_external_or_placeholder(raw):
+            continue
+        if _resolve_within_root(doc_path.parent, raw, root) is None:
+            errors.append(f"{rel_doc}:{line_no}: broken markdown link `{raw}`")
+    return errors
+
+
+def _check_backtick_paths(
+    doc_path: Path,
+    line_no: int,
+    line: str,
+    root: Path,
+    top_dirs: frozenset[str],
+    allowed: frozenset[str],
+) -> list[str]:
+    """Validate backticked repo and relative paths on one prose line."""
+    errors: list[str] = []
+    rel_doc = doc_path.relative_to(root).as_posix()
+    for match in BACKTICK_SPAN_RE.finditer(line):
+        if _is_other_repo_span(line, match.end()):
+            continue
+        for token in match.group(1).split():
+            is_relative = _classify_backtick_token(token, top_dirs, allowed)
+            if is_relative is None:
+                continue
+            cleaned = token.strip("'\",;")
+            base_dir = doc_path.parent if is_relative else root
+            if _resolve_within_root(base_dir, cleaned, root) is None:
+                kind = "relative path" if is_relative else "backticked path"
+                errors.append(f"{rel_doc}:{line_no}: dead {kind} `{cleaned}`")
+    return errors
+
+
+def validate_doc_paths_and_links(
+    doc_path: Path,
+    text: str,
+    root: Path = ROOT,
+    allowed_paths: dict[str, frozenset[str]] | None = None,
+) -> list[str]:
+    """Validate local backticked paths, relative paths, and markdown links in a doc."""
+    top_dirs = _top_level_dirs(root)
+    rel_doc = doc_path.relative_to(root).as_posix()
+    allow_map = CONSUMER_DESTINATION_PATHS if allowed_paths is None else allowed_paths
+    allowed = allow_map.get(rel_doc, frozenset())
+    errors: list[str] = []
+    for line_no, line in iter_prose_lines(text):
+        errors.extend(_check_markdown_links(doc_path, line_no, line, root))
+        errors.extend(_check_backtick_paths(doc_path, line_no, line, root, top_dirs, allowed))
+    return errors
+
+
 class PublicRepositoryScopeTest(unittest.TestCase):
     """The public repository holds reusable CI/CD building blocks, not personal assets."""
 
@@ -200,6 +410,119 @@ class PublicRepositoryScopeTest(unittest.TestCase):
             assets_dir.exists(),
             "Personal dashboard assets must not live under assets/ in this public repository.",
         )
+
+
+class ActiveDocsPathAndLinkTest(unittest.TestCase):
+    """Validate local paths and markdown links across all active README and AGENTS docs."""
+
+    def test_discovers_all_active_docs(self) -> None:
+        """Dynamic discovery includes root, example, package, and template docs."""
+        discovered = {p.relative_to(ROOT).as_posix() for p in discover_active_docs(ROOT)}
+        expected = {
+            "AGENTS.md",
+            "README.md",
+            "examples/aggregate-gate/README.md",
+            "examples/size-ratchet/README.md",
+            "python/spark_cave/README.md",
+            "templates/public-repo/AGENTS.md",
+            "templates/public-repo/README-STANDARD.md",
+        }
+        self.assertTrue(expected.issubset(discovered), f"missing expected docs: {expected - discovered}")
+        self.assertFalse(any(p.startswith("archived/") for p in discovered))
+
+    def test_all_active_docs_links_and_paths_resolve(self) -> None:
+        """Every active README*.md and AGENTS.md resolves all local paths and links."""
+        docs = discover_active_docs(ROOT)
+        self.assertGreaterEqual(len(docs), 7)
+        for doc in docs:
+            rel = doc.relative_to(ROOT).as_posix()
+            with self.subTest(doc=rel):
+                errors = validate_doc_paths_and_links(doc, doc.read_text(encoding="utf-8"), ROOT)
+                self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_dead_backticked_path_fails(self) -> None:
+        """A dead backticked repository path fails validation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            doc = root / "README.md"
+            text = "See `docs/does-not-exist.md` for details.\n"
+            doc.write_text(text, encoding="utf-8")
+            errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
+            self.assertEqual(len(errors), 1)
+            self.assertIn("docs/does-not-exist.md", errors[0])
+
+    def test_dead_backticked_path_under_nonexistent_top_dir_fails(self) -> None:
+        """Dead backticked paths under nonexistent top-level dirs fail validation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "README.md"
+            text = (
+                "See `nonexistent/file.md`, `.missing/config`, and `foo/bar/baz`.\n"
+                "Non-path tokens `owner/repo`, `CI/CD`, and `read/write` are skipped.\n"
+            )
+            doc.write_text(text, encoding="utf-8")
+            errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("nonexistent/file.md" in e for e in errors))
+            self.assertTrue(any(".missing/config" in e for e in errors))
+            self.assertTrue(any("foo/bar/baz" in e for e in errors))
+
+    def test_broken_relative_parent_link_fails(self) -> None:
+        """Broken relative ./ and ../ paths fail in both backticks and markdown links."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "examples" / "demo"
+            sub.mkdir(parents=True)
+            doc = sub / "README.md"
+            text = "See `./missing.md`, `../missing.md`, and [guide](../../docs/missing.md#top).\n"
+            doc.write_text(text, encoding="utf-8")
+            errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("./missing.md" in e for e in errors))
+            self.assertTrue(any("../missing.md" in e for e in errors))
+            self.assertTrue(any("../../docs/missing.md#top" in e for e in errors))
+
+    def test_broken_markdown_link_fails(self) -> None:
+        """A broken standard markdown link fails validation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            doc = root / "README.md"
+            text = "Read [the guide](docs/missing-guide.md#usage).\n"
+            doc.write_text(text, encoding="utf-8")
+            errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
+            self.assertEqual(len(errors), 1)
+            self.assertIn("docs/missing-guide.md#usage", errors[0])
+
+    def test_external_anchor_and_placeholder_links_skipped(self) -> None:
+        """External URLs, anchors, placeholders, and other-repo refs do not false-positive."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs" / "real.md").write_text("# Real\n", encoding="utf-8")
+            doc = root / "README.md"
+            text = (
+                "External [web](https://example.com/a), [http](http://example.com), "
+                "[mail](mailto:ops@example.com), [sec](#overview), "
+                "[valid](docs/real.md#intro), [tmpl](<path/to/file>).\n"
+                "Cross-repo `docs/other.md` in `o/alpha` and `docs/*.md`.\n"
+            )
+            doc.write_text(text, encoding="utf-8")
+            errors = validate_doc_paths_and_links(doc, text, root, allowed_paths={})
+            self.assertEqual(errors, [])
+
+    def test_archived_docs_excluded_from_discovery(self) -> None:
+        """Docs under archived/ are excluded by discover_active_docs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Root\n", encoding="utf-8")
+            archived = root / "archived" / "old"
+            archived.mkdir(parents=True)
+            (archived / "README.md").write_text("# Old\n", encoding="utf-8")
+            (archived / "AGENTS.md").write_text("# Old\n", encoding="utf-8")
+            discovered = [p.relative_to(root).as_posix() for p in discover_active_docs(root)]
+            self.assertEqual(discovered, ["README.md"])
 
 
 if __name__ == "__main__":
