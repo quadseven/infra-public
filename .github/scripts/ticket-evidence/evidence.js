@@ -64,8 +64,9 @@ function stripNoise(body) {
 
 /**
  * The tickets a pull request body links, with the strongest link kind each:
- * "closes" (a closing keyword), "refs" or "part-of". Only `Part of` is a
- * partial delivery; the others may close the ticket once every box is ticked.
+ * "closes" (a closing keyword), "refs" or "part-of". `Refs` and `Part of` are
+ * partial deliveries that only tick; a closing keyword may close the ticket
+ * once every box is ticked.
  *
  * @param {string} body
  * @param {string} repo the pull request's own owner/name
@@ -264,14 +265,30 @@ function applyEvidence(body, items, { allowProofs = false } = {}) {
 }
 
 /**
- * Whether the ticket closes as completed now.
+ * Whether evidence applies to a ticket in this state: an open one, or one
+ * closed as completed whose closing keyword is this evidence's own link.
+ * GitHub closes that ticket at the merge, before the workflow runs, so
+ * skipping it would leave its quoted boxes unticked.
  *
- * @param {{kind: string, body: string, labels?: string[], openSubIssues?: number, state?: string}} t
+ * @param {{kind: string, state?: string, stateReason?: string}} t
+ */
+function mayApply({ kind, state = "open", stateReason }) {
+  return state === "open" || (kind === "closes" && stateReason === "completed");
+}
+
+// The kinds that tick and never close, with the reason a comment gives.
+const TICK_ONLY = { "part-of": "a Part of link only ticks", refs: "a Refs link only ticks" };
+
+/**
+ * Whether the ticket closes as completed now. Kind is a link kind from
+ * parseLinks, or "proven" for an evidence comment or a proof run.
+ *
+ * @param {{kind: string, body: string, labels?: string[], openSubIssues?: number, state?: string, stateReason?: string}} t
  * @returns {{close: boolean, why: string}}
  */
-function closeDecision({ kind, body, labels = [], openSubIssues = 0, state = "open" }) {
-  if (state !== "open") return { close: false, why: "the ticket is not open" };
-  if (kind === "part-of") return { close: false, why: "a Part of link only ticks" };
+function closeDecision({ kind, body, labels = [], openSubIssues = 0, state = "open", stateReason }) {
+  if (!mayApply({ kind, state, stateReason })) return { close: false, why: "the ticket is not open" };
+  if (TICK_ONLY[kind]) return { close: false, why: TICK_ONLY[kind] };
   const names = labels.map((l) => String(l).toLowerCase());
   const hold = names.find((n) => HOLD_LABELS.includes(n) || n.startsWith("needs:"));
   if (hold) return { close: false, why: `the ${hold} label holds it` };
@@ -299,11 +316,12 @@ function clip(text) {
 /**
  * The one comment the workflow posts on a ticket.
  *
- * @param {{source: string, result: ReturnType<typeof applyEvidence>, decision: {close: boolean, why: string}}} a
- *   source: one line naming where the evidence came from, with links.
+ * @param {{source: string, result: ReturnType<typeof applyEvidence>, decision: {close: boolean, why: string}, kind?: string, state?: string}} a
+ *   source: one line naming where the evidence came from, with links; state:
+ *   the ticket's state when the evidence was applied.
  * @returns {string}
  */
-function evidenceComment({ source, result, decision, kind = "refs" }) {
+function evidenceComment({ source, result, decision, kind = "refs", state = "open" }) {
   // The pending record, when there is one, sits on the line right after the
   // marker, before any interpolated text: readPending reads it only there.
   const block = pendingBlock(result.pending, kind);
@@ -317,7 +335,8 @@ function evidenceComment({ source, result, decision, kind = "refs" }) {
   if (result.refused.length) {
     parts.push("Not ticked:\n\n" + result.refused.map((r) => `- ${clip(r.text)}: ${inert(r.why)}`).join("\n"));
   }
-  parts.push(decision.close ? "Closed as completed: every box is ticked with evidence." : `Left open: ${inert(decision.why)}.`);
+  const kept = state === "open" ? "Left open" : "Not closed by this evidence";
+  parts.push(decision.close ? "Closed as completed: every box is ticked with evidence." : `${kept}: ${inert(decision.why)}.`);
   return parts.join("\n\n");
 }
 
@@ -371,7 +390,9 @@ function pendingBlock(pending, kind) {
  * The pending proofs of a ticket, read only from comments the workflow
  * identity wrote with the evidence marker first. A later record for the same
  * box replaces an earlier one. Kind is "part-of" when any record came from a
- * `Part of` link, so a proof run never closes a slice's parent.
+ * `Part of` link, so a proof run never closes a slice's parent; otherwise it
+ * is "proven", so a proof run closes the ticket with its last box, whatever
+ * link recorded the proof.
  *
  * @param {Array<{user?: {login?: string}, body?: string}>} comments oldest first
  * @param {string} login the workflow identity, e.g. github-actions[bot]
@@ -379,7 +400,7 @@ function pendingBlock(pending, kind) {
  */
 function readPending(comments, login) {
   const byBox = new Map();
-  let kind = "refs";
+  let kind = "proven";
   for (const c of comments || []) {
     if (!c || !c.user || c.user.login !== login || c.user.type !== "Bot") continue;
     const m = PENDING_RE.exec(c.body || "");
@@ -594,6 +615,7 @@ module.exports = {
   parseEvidence,
   applyEvidence,
   ticketBoxes,
+  mayApply,
   closeDecision,
   evidenceComment,
 };

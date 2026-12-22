@@ -3,9 +3,9 @@ name: ticket evidence
 # Thin caller for this repo's own ticket evidence reusable: infra-public eats
 # its own cooking before any other repo is asked to adopt it, as
 # self-fleet-drift.yml does. A merged pull request's `## Ticket evidence`
-# section ticks the linked ticket's boxes and closes it when none is left; an
-# evidence comment from a member or a fleet App bot does the same for the
-# ticket it sits on. See ticket-evidence.yml for the mechanism.
+# section ticks the linked ticket's boxes, and a closing keyword closes it when
+# none is left; an evidence comment from a member or a fleet App bot ticks and
+# closes the ticket it sits on. See ticket-evidence.yml for the mechanism.
 #
 # The job-level `if` keeps ordinary comments from starting a runner. The
 # schedule runs the recorded `Proof:` commands of open tickets.

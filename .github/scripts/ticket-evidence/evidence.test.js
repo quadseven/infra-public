@@ -111,9 +111,24 @@ const ALL = [
   { text: "The guard runs on the deployed runner", ticked: true, evidence: "run 5 green", proof: "" },
 ];
 
-test("the last box ticked by a Refs link closes the ticket", () => {
+test("the last box ticked by a closing keyword, an evidence comment or a proof run closes the ticket", () => {
   const r = E.applyEvidence(TICKET, ALL);
-  assert.deepEqual(E.closeDecision({ kind: "refs", body: r.body }), { close: true, why: "every box is ticked with evidence" });
+  for (const kind of ["closes", "proven"]) {
+    assert.deepEqual(E.closeDecision({ kind, body: r.body }), { close: true, why: "every box is ticked with evidence" }, kind);
+  }
+});
+
+test("a Refs link never closes, even with every box ticked", () => {
+  const r = E.applyEvidence(TICKET, ALL);
+  assert.deepEqual(E.closeDecision({ kind: "refs", body: r.body }), { close: false, why: "a Refs link only ticks" });
+});
+
+test("evidence applies to an open ticket, and to a closed one only through its own closing keyword", () => {
+  const closed = { state: "closed", stateReason: "completed" };
+  for (const kind of ["part-of", "refs", "proven", "closes"]) assert.ok(E.mayApply({ kind, state: "open" }), kind);
+  for (const kind of ["part-of", "refs", "proven"]) assert.ok(!E.mayApply({ kind, ...closed }), kind);
+  assert.ok(E.mayApply({ kind: "closes", ...closed }));
+  assert.ok(!E.mayApply({ kind: "closes", state: "closed", stateReason: "not_planned" }));
 });
 
 test("a Part of link never closes, even with every box ticked", () => {
@@ -123,23 +138,23 @@ test("a Part of link never closes, even with every box ticked", () => {
 
 test("an open box keeps the ticket open", () => {
   const r = E.applyEvidence(TICKET, ALL.slice(0, 1));
-  assert.deepEqual(E.closeDecision({ kind: "refs", body: r.body }), { close: false, why: "1 box(es) are still open" });
+  assert.deepEqual(E.closeDecision({ kind: "closes", body: r.body }), { close: false, why: "1 box(es) are still open" });
 });
 
 test("open sub-issues block the close", () => {
   const r = E.applyEvidence(TICKET, ALL);
-  assert.equal(E.closeDecision({ kind: "refs", body: r.body, openSubIssues: 2 }).close, false);
+  assert.equal(E.closeDecision({ kind: "closes", body: r.body, openSubIssues: 2 }).close, false);
 });
 
 test("a hold label blocks the close", () => {
   const r = E.applyEvidence(TICKET, ALL);
   for (const label of ["needs-operator", "needs:human", "hold"]) {
-    assert.equal(E.closeDecision({ kind: "refs", body: r.body, labels: [label] }).close, false, label);
+    assert.equal(E.closeDecision({ kind: "closes", body: r.body, labels: [label] }).close, false, label);
   }
 });
 
 test("a ticket with no boxes does not close", () => {
-  assert.deepEqual(E.closeDecision({ kind: "refs", body: "## Why\n\nprose only" }), { close: false, why: "the ticket has no boxes to verify" });
+  assert.deepEqual(E.closeDecision({ kind: "closes", body: "## Why\n\nprose only" }), { close: false, why: "the ticket has no boxes to verify" });
 });
 
 test("the evidence comment carries the marker, the source and every outcome", () => {
@@ -148,7 +163,7 @@ test("the evidence comment carries the marker, the source and every outcome", ()
     { text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh run list`" },
     { text: "Nope", ticked: true, evidence: "e", proof: "" },
   ], { allowProofs: true });
-  const text = E.evidenceComment({ source: "merged pull request #5, merge abc", result: r, decision: E.closeDecision({ kind: "refs", body: r.body }) });
+  const text = E.evidenceComment({ source: "merged pull request #5, merge abc", result: r, decision: E.closeDecision({ kind: "closes", body: r.body }) });
   assert.ok(text.startsWith(E.MARKER));
   assert.match(text, /merged pull request #5, merge abc/);
   assert.match(text, /- \[x\] The parser keeps a box split\n {2}Evidence: test_split passed/);
