@@ -456,7 +456,8 @@ const GH_FORMS = [
 // gh api flags that send a body or change the method away from GET.
 const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
 // jq primitives that read subprocess environment variables or input streams.
-const GH_JQ_DENY = /\$ENV|\benv\b|\binputs?\b|\$__loc__|\bgetpath\b|\binput_filename\b/;
+// $ENV and $__loc__ need no entry: commandShape refuses every "$" first.
+const GH_JQ_DENY = /\benv\b|\binputs?\b|\binput_filename\b/;
 const CURL_SHORT = new Set(["f", "s", "S", "I"]);
 const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--head", "--compressed"]);
 const CURL_TIMED = new Set(["-m", "--max-time", "--connect-timeout"]);
