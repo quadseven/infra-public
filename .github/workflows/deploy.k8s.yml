@@ -570,7 +570,7 @@ jobs:
             echo "::error::migrate job did not complete - dumping diagnostics"
             kubectl -n "$NAMESPACE" describe "job/$MIGRATE_JOB" || true
             # `kubectl logs` traverses kubelet:10250, which is firewalled on BYON
-            # nodes (infra #1175) -> i/o timeout, no output. Read the failure
+            # nodes -> i/o timeout, no output. Read the failure
             # over the apiserver instead: the migrate Job's pods set
             # terminationMessagePolicy: FallbackToLogsOnError, so the alembic
             # error lands in the container's terminated.message and is readable

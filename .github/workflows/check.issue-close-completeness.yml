@@ -2,7 +2,7 @@ name: _reusable · issue-close completeness guard
 
 # Reopens an issue closed as COMPLETED while it still has unchecked
 # acceptance/test checkboxes — so issues can't be marked done with open items.
-# An issue with NO checkbox criteria at all is not a pass either (infra#3125):
+# An issue with NO checkbox criteria at all is not a pass either:
 # the guard examined nothing, so it labels the issue closed-unverified (a
 # label, not a comment: comments email the owner) and does not reopen (an issue without checkboxes is legitimate
 # to have). Three states: open items -> reopen, all checked -> stands,
@@ -87,8 +87,8 @@ jobs:
             }
 
             if (state === "no-criteria") {
-              // Nothing was examined, so this is neither a pass nor a reopen
-              // (infra#3125). Mark it with a label, not a comment: every comment
+              // Nothing was examined, so this is neither a pass nor a
+              // reopen. Mark it with a label, not a comment: every comment
               // emails the owner, and this note carried no other information.
               const label = "closed-unverified";
               if ((issue.labels || []).some((l) => (l.name || "").toLowerCase() === label)) {

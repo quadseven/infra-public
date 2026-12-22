@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           pinned=$(tr -d '[:space:]' < "$PIN_FILE")
-          # `timeout 30` bounds the external network call (#1196): a half-open
+          # `timeout 30` bounds the external network call: a half-open
           # connection should fail fast under pipefail, not burn the job's full
           # timeout-minutes and tie up the runner.
           upstream=$(timeout 30 git ls-remote "$UPSTREAM_REPO" "$UPSTREAM_REF" | awk '{print $1}')

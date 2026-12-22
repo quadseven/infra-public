@@ -90,7 +90,7 @@ function handleContinuationLine(state, line) {
  *
  * `total` exists because "nothing unchecked" means two different things: every
  * criterion was met, or there were no criteria to meet. The guard used to
- * treat both as a pass (infra#3125).
+ * treat both as a pass.
  *
  * @param {string} body
  * @returns {{unchecked: string[], total: number}}
@@ -154,7 +154,7 @@ function findUncheckedItems(body) {
  *   "all-checked" some criteria, all checked            -> done
  *   "no-criteria" no checkbox criteria at all           -> unknowable
  * The third is not a pass: a guard that examined nothing cannot say the work
- * was verified (infra#3125).
+ * was verified.
  *
  * @param {string} body
  * @returns {{state: "open-items"|"all-checked"|"no-criteria", unchecked: string[], total: number}}

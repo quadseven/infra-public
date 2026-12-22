@@ -20,12 +20,12 @@ name: leak-scan
 # because a workflow cannot pin a SHA that does not exist yet. Bump it to the
 # merge commit once this lands, the same as any other pin here.
 #
-# allowed-repo-refs: this repo cites the private tracker's issue numbers by
-# convention - `infra#1234` appears in nearly every workflow header here and
-# in the sync workflow's PR body - so those refs are exempted rather than
-# blocked. Whether that convention should change is a separate call; blocking
-# it here would only mean this guard gets switched off. This repo's own
-# `infra-public#123` refs are always exempt and need no entry.
+# allowed-repo-refs: a PR or issue here may cite the private tracker by its
+# bare name and an issue number, so this scan exempts that form. The exemption
+# does not cover the files other repos call, fetch, sync or copy: the scanner's
+# fixture suite (check.leak-scan-guard.yml) scans everything under .github/,
+# templates/ and examples/ without it. This repo's own `infra-public#123` refs
+# are always exempt and need no entry.
 #
 # DENY-LIST LAYER, PR runs only. Terms with no generic shape (people,
 # products, projects) are read at run time from the SSM parameter below,

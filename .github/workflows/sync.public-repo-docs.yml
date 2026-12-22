@@ -2,7 +2,7 @@ name: sync · public-repo docs
 
 # Keeps a consuming repo's root-level AGENTS.md and CLAUDE.md in sync with the
 # canonical copies at quadseven/infra-public/templates/public-repo/. Those two
-# files are the public-repo write policy (infra#2953): every quadseven public
+# files are the public-repo write policy: every quadseven public
 # repo should carry the same rules rather than a hand-copied, drifting
 # duplicate. This workflow diffs the calling repo's copies against the
 # canonical ones and opens a normal PR with the update when they differ (or
@@ -15,7 +15,7 @@ name: sync · public-repo docs
 # and everything from that line down is kept byte-for-byte. A target without
 # the line is replaced only if it is byte-identical to some published template
 # version; anything else is left alone, with a warning that says how to adopt
-# the marker (infra#3803).
+# the marker.
 #
 # The sync PR is pushed and opened with a GitHub App installation token when
 # the caller passes DOCS_SYNC_APP_CLIENT_ID and DOCS_SYNC_APP_KEY. GitHub starts no
@@ -138,7 +138,7 @@ jobs:
             fi
             # No marker: replace only a file byte-identical to SOME published template
             # version: the repo never customized it. Anything else is
-            # repo-specific, and cp would delete it (mod-overseer#110 was a
+            # repo-specific, and cp would delete it (one early sync PR was a
             # +0/-122 deletion). Blob ids are collected before grep so that
             # grep -q exiting early cannot fail the pipeline under pipefail.
             tgt_blob=$(git hash-object --no-filters "$tgt")
@@ -148,7 +148,7 @@ jobs:
               cp "$canon" "$tgt"
               changed=true
             else
-              echo "::warning title=${f} not synced::${f} has repo-specific content and no '${marker}' line, so infra-public policy updates will NOT reach this file. To fix: put the current template at the top, then that line, then this repo's own content. From then on only the part above the line is synced (infra#3803)."
+              echo "::warning title=${f} not synced::${f} has repo-specific content and no '${marker}' line, so infra-public policy updates will NOT reach this file. To fix: put the current template at the top, then that line, then this repo's own content. From then on only the part above the line is synced."
             fi
           done
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
