@@ -69,6 +69,13 @@ canonical script to recheck them.
   `actions/setup-node` v4) passes the Rule 1 SHA check but still runs on
   Node-20. The comment is reduced to its bare major before the lookup, so
   `# v4.2.2` cannot evade the `{"v4"}` table (#72, same failure mode as #64).
+- **Runner tools.** A job in a reusable whose `runs-on:` is an expression runs
+  on whatever the caller picks, so it may not call `node`, `npm`, `npx`, `jq`,
+  `gh`, `python`, `python3`, `uv` or `uvx` on trust (#273). It sets the tool up
+  in an earlier step, checks `command -v <tool>` first, or declares it with
+  `# hygiene: runner-provides <tool> [<tool>] - <reason>`. The rule does not see
+  a tool that a called script starts, and it counts a setup step even when that
+  step's own `if:` can skip it.
 
 ## File scope
 

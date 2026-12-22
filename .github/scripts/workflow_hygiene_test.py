@@ -34,6 +34,7 @@ from workflow_hygiene import (
     lint_gh_on_arc,
     lint_job_timeouts,
     lint_pin_labels,
+    lint_runner_tools,
     lint_shell_script,
     lint_targets,
     lint_template_injection,
@@ -723,6 +724,112 @@ class BranchSwitchAndGhAndPinLabels(unittest.TestCase):
         self.assertEqual(len(errors), 2, errors)
         self.assertTrue(any("local action" in e for e in errors))
         self.assertTrue(any("`gh` in job" in e for e in errors))
+
+
+class RunnerTools(unittest.TestCase):
+    """A reusable's job on a caller-picked runner sets up or declares its tools."""
+
+    @staticmethod
+    def _workflow(steps, runs_on="${{ inputs.runner }}", on="workflow_call", note=""):
+        return (
+            f"on:\n  {on}:\njobs:\n  prove:\n    runs-on: {runs_on}\n{note}"
+            f"    timeout-minutes: 5\n    steps:\n{steps}"
+        )
+
+    def test_a_tool_nothing_sets_up_is_flagged_on_its_line(self):
+        for call in (
+            "node a/prove.js",
+            "npx x",
+            "jq . f",
+            "python3 x.py",
+            "uvx ruff",
+            "cat f | jq .",
+            "if ! gh pr list; then",
+            "n=$(gh api x)",
+            'v="$(jq -r .a f)"',
+        ):
+            with self.subTest(call=call):
+                errors = lint_runner_tools(
+                    DUMMY, self._workflow(f"      - run: |\n          {call}\n")
+                )
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(":9:", errors[0])
+                self.assertIn("`prove`", errors[0])
+
+    def test_the_line_that_failed_every_scheduled_proof_run_is_flagged(self):
+        errors = lint_runner_tools(
+            DUMMY, self._workflow("      - run: node _src/prove.js\n")
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("`node`", errors[0])
+
+    def test_each_tool_is_reported_once_per_job(self):
+        steps = (
+            "      - run: |\n          jq . a\n          jq . b\n          gh api x\n"
+        )
+        self.assertEqual(len(lint_runner_tools(DUMMY, self._workflow(steps))), 2)
+
+    def test_a_setup_action_covers_later_steps_only(self):
+        setup = f"      - uses: actions/setup-node@{'a' * 40}  # v6\n"
+        call = "      - run: node x.js\n"
+        self.assertEqual(lint_runner_tools(DUMMY, self._workflow(setup + call)), [])
+        self.assertEqual(len(lint_runner_tools(DUMMY, self._workflow(call + setup))), 1)
+        self.assertEqual(
+            len(
+                lint_runner_tools(
+                    DUMMY, self._workflow(setup + "      - run: jq . f\n")
+                )
+            ),
+            1,
+        )
+
+    def test_a_step_that_looks_for_the_tool_first_passes(self):
+        steps = "      - run: |\n          command -v gh > /dev/null || exit 1\n      - run: gh api x\n"
+        self.assertEqual(lint_runner_tools(DUMMY, self._workflow(steps)), [])
+
+    def test_a_declared_tool_passes_and_an_undeclared_one_does_not(self):
+        steps = "      - run: |\n          gh api x | jq .\n          python3 x.py\n"
+        note = (
+            "    # hygiene: runner-provides gh jq - the caller's runner carries both\n"
+        )
+        errors = lint_runner_tools(DUMMY, self._workflow(steps, note=note))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("`python3`", errors[0])
+        # A tool named only in the reason is not declared.
+        note = "    # hygiene: runner-provides gh - unlike jq\n"
+        self.assertEqual(
+            len(lint_runner_tools(DUMMY, self._workflow(steps, note=note))), 2
+        )
+
+    def test_text_that_only_names_a_tool_passes(self):
+        steps = (
+            "      - name: run gh and node\n        run: |\n          # gh api x\n"
+            '          echo "install jq or node first"\n          x --jq .a\n'
+        )
+        self.assertEqual(lint_runner_tools(DUMMY, self._workflow(steps)), [])
+
+    def test_a_fixed_runner_or_a_workflow_nobody_calls_is_exempt(self):
+        steps = "      - run: node x.js\n"
+        self.assertEqual(
+            lint_runner_tools(DUMMY, self._workflow(steps, runs_on="ubuntu-latest")), []
+        )
+        self.assertEqual(
+            lint_runner_tools(DUMMY, self._workflow(steps, on="pull_request")), []
+        )
+
+    def test_lint_file_wires_the_rule_for_workflows(self):
+        before = Path.cwd()
+        with tempfile.TemporaryDirectory() as d:
+            wf = Path(d) / ".github" / "workflows"
+            wf.mkdir(parents=True)
+            (wf / "w.yml").write_text(self._workflow("      - run: node x.js\n"))
+            os.chdir(d)
+            try:
+                errors = lint_file(Path(".github/workflows/w.yml"))
+            finally:
+                os.chdir(before)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("runner tools", errors[0])
 
 
 class TemplateInjection(unittest.TestCase):

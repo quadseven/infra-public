@@ -25,6 +25,11 @@ name: _reusable · ticket evidence
 # comments the output once and leaves the ticket open. Commands are read only
 # from the workflow identity's comments, never from the editable ticket body.
 #
+# The prove job brings its own tools: Node from the script action, and a pinned
+# gh where the runner has none. A proof run that fails keeps one open issue in
+# the caller's repository, rewritten by each failing run and closed by the next
+# run that finishes; a run whose runner never starts cannot report itself.
+#
 # Trust: an evidence comment counts only from a repository owner, member or
 # collaborator, or from a Bot account whose login is exactly one of
 # `allowed-authors` plus `[bot]`; a person who takes an App's bare name is not
@@ -270,13 +275,47 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: _ticket-evidence-src
           persist-credentials: false
+      - name: "Install gh where the runner lacks it"
+        # Most proofs are gh commands. Hosted images carry gh; a self-hosted
+        # one may not, and there every gh proof could only fail. Pinned version
+        # and checksums, from the release's own checksums file: bump all three
+        # together.
+        env:
+          GH_VERSION: "2.108.0"
+          SHA256_AMD64: 09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+          SHA256_ARM64: 46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+        run: |
+          set -euo pipefail
+          if command -v gh > /dev/null; then
+            echo "the runner already has gh"
+            exit 0
+          fi
+          machine="$(uname -s)-$(uname -m)"
+          case "$machine" in
+            Linux-x86_64) arch=amd64 sum="$SHA256_AMD64" ;;
+            Linux-aarch64) arch=arm64 sum="$SHA256_ARM64" ;;
+            *) echo "::error::no pinned gh for $machine"; exit 1 ;;
+          esac
+          dir=$(mktemp -d "$RUNNER_TEMP/gh.XXXXXX")
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 180 -o "$dir/gh.tar.gz" \
+            "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz"
+          echo "$sum  $dir/gh.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/gh.tar.gz" -C "$dir"
+          printf '%s\n' "$dir/gh_${GH_VERSION}_linux_${arch}/bin" >> "$GITHUB_PATH"
+      # Run inside the script action, which carries its own Node: a `run: node`
+      # step stops with exit 127 on a runner that has none.
       - id: run
         name: "Run each due proof"
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           PROOFS: ${{ needs.collect.outputs.proofs }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: node _ticket-evidence-src/.github/scripts/ticket-evidence/prove.js
+        with:
+          script: |
+            const path = require("path");
+            require(path.join(process.env.GITHUB_WORKSPACE, "_ticket-evidence-src",
+              ".github", "scripts", "ticket-evidence", "prove.js")).main();
 
   settle:
     needs: prove
@@ -357,6 +396,65 @@ jobs:
               core.info(`#${number}: ${passed.length} passed, ${failed.length} failed; ` +
                 `${decision.close ? "closed" : "open: " + decision.why}`);
             }
+
+  # A failed proof run used to leave only a red scheduled run that nobody reads.
+  # The report is self-contained (no checkout), so it still works when fetching
+  # the engine is what failed.
+
+  report:
+    needs: [collect, prove, settle]
+    if: >-
+      !cancelled() && (contains(needs.*.result, 'failure') ||
+      contains(needs.*.result, 'cancelled') || needs.settle.result == 'success')
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          COLLECT: ${{ needs.collect.result }}
+          PROVE: ${{ needs.prove.result }}
+          SETTLE: ${{ needs.settle.result }}
+        with:
+          script: |
+            const MARKER = "<!-- ticket-evidence:run-failed -->";
+            const { owner, repo } = context.repo;
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const failed = ["collect", "prove", "settle"]
+              .map((job) => [job, process.env[job.toUpperCase()]])
+              .filter(([, result]) => result === "failure" || result === "cancelled");
+            const open = (await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: "open", creator: "github-actions[bot]", per_page: 100,
+            })).find((i) => !i.pull_request && i.user && i.user.login === "github-actions[bot]"
+              && (i.body || "").startsWith(MARKER));
+            if (!failed.length) {
+              if (!open) { core.info("the proof run finished; no failure report is open"); return; }
+              await github.rest.issues.update({
+                owner, repo, issue_number: open.number, state: "closed", state_reason: "completed",
+                body: `${MARKER}\nProof runs finish again: ${run}`,
+              });
+              core.info(`the proof run finished; closed #${open.number}`);
+              return;
+            }
+            const body = [
+              MARKER,
+              "The latest proof run did not finish, so recorded `Proof:` commands may not have run and the boxes they prove stay open.",
+              "",
+              `- Run: ${run} (${context.eventName})`,
+              ...failed.map(([job, result]) => `- Job \`${job}\`: ${result}`),
+              "",
+              "Each failing run rewrites this issue, and the next run that finishes closes it.",
+            ].join("\n");
+            if (open) {
+              await github.rest.issues.update({ owner, repo, issue_number: open.number, body });
+              core.warning(`proof run failed; updated #${open.number}`);
+              return;
+            }
+            const { data: issue } = await github.rest.issues.create({
+              owner, repo, title: "Ticket evidence: proof runs are failing", body,
+            });
+            core.warning(`proof run failed; opened #${issue.number}`);
 
   # --- filing: every open box of a ticket names its proof ---------------------
   #

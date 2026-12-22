@@ -81,6 +81,7 @@ permissions:
 
 jobs:
   check-upstream:
+    # hygiene: runner-provides gh - the caller's runner must carry it
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:

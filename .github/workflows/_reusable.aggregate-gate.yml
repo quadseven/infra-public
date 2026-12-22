@@ -149,6 +149,7 @@ on:
 jobs:
   aggregate:
     name: aggregate
+    # hygiene: runner-provides python3 - the caller's runner must carry it
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
