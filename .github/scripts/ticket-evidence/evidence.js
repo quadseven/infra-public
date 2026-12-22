@@ -23,6 +23,7 @@
 // GitHub I/O. The close decision reuses the close-completeness parser, so
 // this closer and the guard cannot disagree about what an open box is.
 
+const net = require("net");
 const { classify, EXEMPT_RE } = require("../close-completeness/parse.js");
 
 const SECTION = "ticket evidence";
@@ -456,9 +457,23 @@ const GH_FORMS = [
 const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
 // jq primitives that read subprocess environment variables or input streams.
 const GH_JQ_DENY = /\$ENV|\benv\b|\binputs?\b|\$__loc__|\bgetpath\b|\binput_filename\b/;
-const CURL_SHORT = new Set(["f", "s", "S", "L", "I"]);
-const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--location", "--head", "--compressed"]);
+const CURL_SHORT = new Set(["f", "s", "S", "I"]);
+const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--head", "--compressed"]);
 const CURL_TIMED = new Set(["-m", "--max-time", "--connect-timeout"]);
+const INTERNAL_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".svc",
+  ".svc.cluster.local",
+  ".ts.net",
+  ".home.arpa",
+  ".lan",
+  ".localdomain",
+  ".intranet",
+  ".corp",
+  ".private",
+];
 const DNS_PROGRAMS = new Set(["dig", "nslookup", "host"]);
 
 /** Split a command into words: plain words and '...' or "..." quoted runs. */
@@ -560,6 +575,38 @@ function validateGhCommand(argv, args) {
   return { ok: true, argv };
 }
 
+function isIpLiteral(host) {
+  if (host.startsWith("[") || host.endsWith("]") || host.includes(":")) return true;
+  if (net.isIP(host) !== 0) return true;
+  return /^(?:(?:0x[0-9a-f]+|\d+)\.)*(?:0x[0-9a-f]+|\d+)$/i.test(host);
+}
+
+function isInternalHost(host) {
+  if (!host.includes(".")) return true;
+  return host === "localhost" || INTERNAL_HOST_SUFFIXES.some((s) => host.endsWith(s));
+}
+
+function validateCurlUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, why: "curl URL is invalid" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, why: "curl URL must use http or https" };
+  }
+  const authority = raw.slice(raw.indexOf("://") + 3).split(/[/?#]/)[0];
+  if (parsed.username || parsed.password || authority.includes("@")) {
+    return { ok: false, why: "curl URL may not contain credentials" };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host) return { ok: false, why: "curl URL has no host" };
+  if (isIpLiteral(host)) return { ok: false, why: "curl URL may not use an IP literal" };
+  if (isInternalHost(host)) return { ok: false, why: "curl URL may not target an internal host" };
+  return null;
+}
+
 function validateCurlCommand(argv, args) {
   let url = 0;
   for (let i = 0; i < args.length; i++) {
@@ -572,6 +619,8 @@ function validateCurlCommand(argv, args) {
     } else if (/^-[A-Za-z]+$/.test(a)) {
       if (![...a.slice(1)].every((ch) => CURL_SHORT.has(ch))) return { ok: false, why: `curl flag ${a} is not read-only` };
     } else if (/^https?:\/\/[^\s]+$/.test(a)) {
+      const urlErr = validateCurlUrl(a);
+      if (urlErr) return urlErr;
       url++;
     } else {
       return { ok: false, why: `curl argument ${a} is not allowed` };
