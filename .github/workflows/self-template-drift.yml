@@ -1,0 +1,13 @@
+name: check - shared documentation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/_reusable.template-drift.yml
+    with:
+      script-ref: ${{ github.sha }}

@@ -21,6 +21,8 @@ on:
       - ".github/scripts/sync_docs_steps_test.py"
       - ".github/scripts/check_private_leaks.py"
       - ".github/scripts/deploy_k8s_steps_test.py"
+      - ".github/scripts/template_drift.py"
+      - ".github/scripts/template_drift_test.py"
       - ".github/scripts/fleet_drift.py"
       - ".github/scripts/fleet_drift_test.py"
       - ".github/scripts/check_python_uv_pin_test.py"
@@ -57,3 +59,5 @@ jobs:
         run: python3 .github/scripts/sync_docs_steps_test.py
       - name: "check.python pins uv and a retrying setup-uv (infra-public#216)"
         run: python3 .github/scripts/check_python_uv_pin_test.py
+      - name: "Unit tests for the shared documentation check"
+        run: python3 .github/scripts/template_drift_test.py

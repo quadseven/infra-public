@@ -228,7 +228,7 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 <!-- END fleet-rules -->
 
 
-# Working in infra-public
+## Working in infra-public
 
 This repository is the shared CI/CD library for the `quadseven` fleet: reusable
 GitHub Actions workflows, the guard scripts behind them, the public-repo policy
