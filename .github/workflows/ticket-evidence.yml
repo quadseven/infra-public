@@ -3,8 +3,11 @@ name: _reusable · ticket evidence
 # Ticks a ticket's acceptance boxes from quoted evidence and closes the ticket
 # when no box is left (the ticket evidence spec in the private tracker). Two sources of evidence:
 #
-# - a merged pull request whose body carries a `## Ticket evidence` section,
-#   quoting each box of a linked ticket with an `Evidence:` line;
+# - a pull request merged into the default branch whose body carries a
+#   `## Ticket evidence` section, quoting each box of a linked ticket with an
+#   `Evidence:` line. A merge into any other branch ticks, records and closes
+#   nothing, and the run says so in a notice: in a stack, the evidence belongs
+#   into the pull request that lands on the default branch;
 # - an issue comment that opens with `## Ticket evidence`, from an author the
 #   caller allows (a repository member, or a fleet App bot it names).
 #
@@ -122,6 +125,13 @@ jobs:
             if (p.pull_request) {
               const pr = p.pull_request;
               if (!pr.merged) { core.info("pull request closed unmerged: nothing to do"); return; }
+              // Merged is not yet on the default branch: a stacked pull request
+              // merges into its parent's branch, which may never land.
+              const into = (pr.base || {}).ref;
+              const main = (p.repository || {}).default_branch;
+              if (!main || into !== main) {
+                core.notice(`merged into ${into}, not on the default branch: nothing to tick`); return;
+              }
               const body = pr.body || "";
               kinds = new Map(E.parseLinks(body, `${owner}/${repo}`)
                 .map((l) => [`${l.repo.toLowerCase()}#${l.number}`, l.kind]));
