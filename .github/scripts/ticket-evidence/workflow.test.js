@@ -48,7 +48,7 @@ function workspace() {
 const TICKET_BODY = "## Acceptance criteria\n\n- [ ] Box one\n- [ ] Box two\n";
 
 async function run(payload, { issues = {}, allowed = "" } = {}) {
-  const calls = { update: [], createComment: [], addLabels: [], info: [] };
+  const calls = { update: [], createComment: [], addLabels: [], info: [], notice: [] };
   const github = {
     rest: {
       issues: {
@@ -60,7 +60,7 @@ async function run(payload, { issues = {}, allowed = "" } = {}) {
     },
   };
   const context = { payload, eventName: payload.pull_request ? "pull_request" : "issue_comment", repo: { owner: "o", repo: "r" } };
-  const core = { info: (m) => calls.info.push(m), warning: () => {} };
+  const core = { info: (m) => calls.info.push(m), notice: (m) => calls.notice.push(m), warning: () => {} };
   const root = workspace();
   process.env.GITHUB_WORKSPACE = root;
   process.env.ALLOWED_AUTHORS = allowed;
@@ -74,8 +74,9 @@ async function run(payload, { issues = {}, allowed = "" } = {}) {
 }
 
 const ticket = (extra = {}) => ({ number: 7, state: "open", body: TICKET_BODY, labels: [], ...extra });
-const merged = (body, extra = {}) => ({
-  pull_request: { number: 5, merged: true, body, merge_commit_sha: "abcdef1234567890", html_url: "https://github.com/o/r/pull/5", ...extra },
+const merged = (body, extra = {}, defaultBranch = "main") => ({
+  repository: { default_branch: defaultBranch },
+  pull_request: { number: 5, merged: true, base: { ref: defaultBranch }, body, merge_commit_sha: "abcdef1234567890", html_url: "https://github.com/o/r/pull/5", ...extra },
 });
 const BOTH = "#7\n- [x] Box one\n  Evidence: test_one passed\n- [x] Box two\n  Evidence: test_two passed";
 const section = (s, link = "Refs #7") => `## Ticket evidence\n\n${s}\n\n## Dependencies\n\n${link}\n`;
@@ -150,6 +151,34 @@ test("a merged Part of pull request ticks but never closes", async () => {
 test("an unmerged pull request does nothing", async () => {
   const c = await run(merged(section(BOTH), { merged: false }), { issues: { 7: ticket() } });
   assert.equal(c.update.length + c.createComment.length, 0);
+});
+
+test("a pull request merged into another branch leaves the ticket untouched, and the run says why in a notice", async () => {
+  // Boxes to tick, a proof to record and a closing keyword: none of them counts.
+  const body = section("#7\n- [x] Box one\n  Evidence: e1\n- [ ] Box two\n  Proof: `dig +short example.com`", "Closes #7");
+  const member = { user: { login: "m", type: "User" }, author_association: "MEMBER" };
+  for (const [base, defaultBranch] of [["feature/part-1", "main"], ["main", "trunk"], ["Main", "main"]]) {
+    for (const b of [body, section(BOTH, "Closes #7")]) {
+      const c = await run(merged(b, { ...member, base: { ref: base } }, defaultBranch), { issues: { 7: ticket() } });
+      assert.equal(c.update.length + c.createComment.length + c.addLabels.length, 0, `${base} beside ${defaultBranch}`);
+      assert.deepEqual(c.notice, [`merged into ${base}, not on the default branch: nothing to tick`]);
+    }
+  }
+});
+
+test("the same pull request merged into the default branch ticks and closes, whatever that branch is called", async () => {
+  for (const branch of ["main", "trunk"]) {
+    const c = await run(merged(section(BOTH, "Closes #7"), {}, branch), { issues: { 7: ticket() } });
+    assert.deepEqual(c.update.map((u) => u.body || u.state), [TICKET_BODY.replaceAll("[ ]", "[x]"), "closed"], branch);
+    assert.equal(c.createComment.length + c.notice.length, 1);
+  }
+});
+
+test("a merge whose event does not name the default branch ticks nothing", async () => {
+  for (const base of [{ ref: "main" }, undefined]) {
+    const c = await run({ ...merged(section(BOTH, "Closes #7"), { base }), repository: undefined }, { issues: { 7: ticket() } });
+    assert.equal(c.update.length + c.createComment.length, 0);
+  }
 });
 
 test("open sub-issues keep the ticket open after ticking", async () => {
