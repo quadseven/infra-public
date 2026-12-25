@@ -50,14 +50,14 @@ class DocsSyncLeakScan(unittest.TestCase):
         workflow = Path(__file__).parents[1] / "workflows/sync.public-repo-docs.yml"
         text = workflow.read_text()
         scan_start = text.index("      - name: Scan sync diff and PR text")
-        push = text.index("git push -f ", scan_start)
+        push = text.index("      - name: Push verified sync commit")
+        self.assertLess(scan_start, push)
         scan_step = text[scan_start:push]
         self.assertIn("check_private_leaks.py", scan_step)
         self.assertIn("--diff", scan_step)
         self.assertIn("--text-file ../pr-text.txt", scan_step)
         prepare_start = text.index("      - name: Prepare sync commit and PR text")
         self.assertIn("cat ../pr-title.txt ../pr-body.txt > ../pr-text.txt", text[prepare_start:scan_start])
-        self.assertLess(scan_start, push)
 
 
 class ShaPinning(unittest.TestCase):
