@@ -23,6 +23,7 @@
 // GitHub I/O. The close decision reuses the close-completeness parser, so
 // this closer and the guard cannot disagree about what an open box is.
 
+const net = require("net");
 const { classify, EXEMPT_RE } = require("../close-completeness/parse.js");
 
 const SECTION = "ticket evidence";
@@ -454,9 +455,26 @@ const GH_FORMS = [
 ];
 // gh api flags that send a body or change the method away from GET.
 const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
-const CURL_SHORT = new Set(["f", "s", "S", "L", "I"]);
-const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--location", "--head", "--compressed"]);
+// jq primitives that read subprocess environment variables or input streams.
+// $ENV and $__loc__ need no entry: commandShape refuses every "$" first.
+const GH_JQ_DENY = /\benv\b|\binputs?\b|\binput_filename\b/;
+const CURL_SHORT = new Set(["f", "s", "S", "I"]);
+const CURL_LONG = new Set(["--fail", "--silent", "--show-error", "--head", "--compressed"]);
 const CURL_TIMED = new Set(["-m", "--max-time", "--connect-timeout"]);
+const INTERNAL_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".svc",
+  ".svc.cluster.local",
+  ".ts.net",
+  ".home.arpa",
+  ".lan",
+  ".localdomain",
+  ".intranet",
+  ".corp",
+  ".private",
+];
 const DNS_PROGRAMS = new Set(["dig", "nslookup", "host"]);
 
 /** Split a command into words: plain words and '...' or "..." quoted runs. */
@@ -504,6 +522,48 @@ function validateGhApiArgs(args) {
   return null;
 }
 
+function extractGhJqFilters(args) {
+  const filters = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--jq" || a === "-q") {
+      if (i + 1 >= args.length || !args[i + 1].trim()) {
+        return { ok: false, why: `gh ${a} needs a jq filter expression` };
+      }
+      filters.push(args[++i]);
+    } else if (a.startsWith("--jq=")) {
+      const expr = a.slice(5);
+      if (!expr.trim()) return { ok: false, why: "gh --jq needs a jq filter expression" };
+      filters.push(expr);
+    } else if (a.startsWith("-q=")) {
+      const expr = a.slice(3);
+      if (!expr.trim()) return { ok: false, why: "gh -q needs a jq filter expression" };
+      filters.push(expr);
+    } else if (a.startsWith("-q")) {
+      const expr = a.slice(2);
+      if (!expr.trim()) return { ok: false, why: "gh -q needs a jq filter expression" };
+      filters.push(expr);
+    } else if (/^-[^-]/.test(a) && a.indexOf("q", 2) !== -1) {
+      // gh reads grouped short flags as a cluster, so -iq EXPR is --include --jq EXPR
+      // and -cqEXPR is --comments --jq EXPR. Refuse any cluster that carries q
+      // after its first letter rather than parse it, so no filter goes unchecked.
+      return { ok: false, why: "gh -q may not be grouped with other short flags" };
+    }
+  }
+  return { ok: true, filters };
+}
+
+function validateGhJqArgs(args) {
+  const extracted = extractGhJqFilters(args);
+  if (!extracted.ok) return extracted;
+  for (const expr of extracted.filters) {
+    if (GH_JQ_DENY.test(expr)) {
+      return { ok: false, why: "gh jq filter may not read environment or input streams" };
+    }
+  }
+  return null;
+}
+
 function validateGhCommand(argv, args) {
   const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
   if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
@@ -511,7 +571,41 @@ function validateGhCommand(argv, args) {
     const err = validateGhApiArgs(args);
     if (err) return err;
   }
+  const jqErr = validateGhJqArgs(args);
+  if (jqErr) return jqErr;
   return { ok: true, argv };
+}
+
+function isIpLiteral(host) {
+  if (host.startsWith("[") || host.endsWith("]") || host.includes(":")) return true;
+  if (net.isIP(host) !== 0) return true;
+  return /^(?:(?:0x[0-9a-f]+|\d+)\.)*(?:0x[0-9a-f]+|\d+)$/i.test(host);
+}
+
+function isInternalHost(host) {
+  if (!host.includes(".")) return true;
+  return host === "localhost" || INTERNAL_HOST_SUFFIXES.some((s) => host.endsWith(s));
+}
+
+function validateCurlUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, why: "curl URL is invalid" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, why: "curl URL must use http or https" };
+  }
+  const authority = raw.slice(raw.indexOf("://") + 3).split(/[/?#]/)[0];
+  if (parsed.username || parsed.password || authority.includes("@")) {
+    return { ok: false, why: "curl URL may not contain credentials" };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host) return { ok: false, why: "curl URL has no host" };
+  if (isIpLiteral(host)) return { ok: false, why: "curl URL may not use an IP literal" };
+  if (isInternalHost(host)) return { ok: false, why: "curl URL may not target an internal host" };
+  return null;
 }
 
 function validateCurlCommand(argv, args) {
@@ -526,6 +620,8 @@ function validateCurlCommand(argv, args) {
     } else if (/^-[A-Za-z]+$/.test(a)) {
       if (![...a.slice(1)].every((ch) => CURL_SHORT.has(ch))) return { ok: false, why: `curl flag ${a} is not read-only` };
     } else if (/^https?:\/\/[^\s]+$/.test(a)) {
+      const urlErr = validateCurlUrl(a);
+      if (urlErr) return urlErr;
       url++;
     } else {
       return { ok: false, why: `curl argument ${a} is not allowed` };

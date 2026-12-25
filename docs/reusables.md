@@ -18,6 +18,21 @@ names the pull-request workflows here that call it, directly or through
 another reusable; those are also worked examples of a caller. "Tested by"
 names the test files under `.github/scripts/` that exercise its text.
 
+For the shared documentation check, pin both the workflow and the template checkout to the same commit SHA:
+
+```yaml
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  docs:
+    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@<commit-sha>
+    with:
+      script-ref: <commit-sha>
+```
+
+Keep the shared block above the marker in both files. Repo-specific outline headings are warnings. If present, `GEMINI.md` is a single `@AGENTS.md` pointer.
+
 | Workflow | Run on PRs by | Tested by |
 | --- | --- | --- |
 | [`_reusable.aggregate-gate.yml`](#reusableaggregate-gateyml) | `canary.aggregate-gate-poll.yml`, `canary.aggregate-gate.yml` | `aggregate_gate_test.py` |
@@ -26,6 +41,7 @@ names the test files under `.github/scripts/` that exercise its text.
 | [`_reusable.leak-scan.yml`](#reusableleak-scanyml) | `self-leak-scan.yml` | `leak_scan_steps_test.py` |
 | [`_reusable.size-ratchet.yml`](#reusablesize-ratchetyml) | - | `size_ratchet_test.py` |
 | [`_reusable.smoke-test.yml`](#reusablesmoke-testyml) | `canary.smoke-test.yml` | - |
+| [`_reusable.template-drift.yml`](#reusabletemplate-driftyml) | `self-template-drift.yml` | `template_drift_test.py` |
 | [`_reusable.upstream-drift-check.yml`](#reusableupstream-drift-checkyml) | `canary.upstream-drift-check.yml` | `workflow_hygiene_test.py` |
 | [`build.container-multiarch.yml`](#buildcontainer-multiarchyml) | `canary.ship-python.yml` | - |
 | [`build.container.yml`](#buildcontaineryml) | `canary.build-container.yml` | - |
@@ -166,6 +182,21 @@ Run on PRs by: `canary.smoke-test.yml`. Tested by: nothing in this repository.
 | `pre-delay` | number | no | `0` | Seconds to sleep before probing (propagation wait after a deploy). 0 = no wait. |
 | `user-agent` | string | no | `infra-public-smoke/1.0` | User-Agent sent on every probe. |
 | `timeout-minutes` | number | no | `10` | Job timeout. |
+
+
+## _reusable.template-drift.yml
+
+_reusable - shared documentation check. Source: [`.github/workflows/_reusable.template-drift.yml`](../.github/workflows/_reusable.template-drift.yml).
+
+Run on PRs by: `self-template-drift.yml`. Tested by: `.github/scripts/template_drift_test.py`.
+
+### Inputs
+
+| Name | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `script-ref` | string | yes |  | Full commit SHA of the canonical templates and check script. Use the same SHA as the workflow pin. |
+| `runner` | string | no | `ubuntu-latest` | Runner label. Requires python3. |
+| `timeout-minutes` | number | no | `5` | Job timeout. |
 
 
 ## _reusable.upstream-drift-check.yml
