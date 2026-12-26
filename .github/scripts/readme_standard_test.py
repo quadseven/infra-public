@@ -193,6 +193,44 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
                     ]
                     self.assertEqual(unexpected, [], f"unexpected org repo ref: {line}")
 
+    def test_synced_agents_has_one_pull_request_section(self) -> None:
+        # Source: issue #251 criterion 1 (one pull request section matching Chief).
+        for label, path in (
+            ("templates/public-repo/AGENTS.md", ROOT / "templates" / "public-repo" / "AGENTS.md"),
+            ("AGENTS.md", ROOT / "AGENTS.md"),
+        ):
+            with self.subTest(file=label):
+                header = self._synced_header(path)
+                pr_h2 = [
+                    line
+                    for line in header.splitlines()
+                    if line.startswith("## ") and "pull request" in line.lower()
+                ]
+                self.assertEqual(pr_h2, ["## Pull requests"])
+                self.assertNotIn("`Grug - Chief` reads the PR body.", header)
+
+    def test_synced_agents_has_no_em_dashes_or_dated_words(self) -> None:
+        # Source: issue #251 criterion 3 (no em dashes and no dated words).
+        for label, path in (
+            ("templates/public-repo/AGENTS.md", ROOT / "templates" / "public-repo" / "AGENTS.md"),
+            ("AGENTS.md", ROOT / "AGENTS.md"),
+        ):
+            with self.subTest(file=label):
+                header = self._synced_header(path)
+                self.assertNotIn("\u2014", header)
+                self.assertIsNone(re.search(r"\b(?:tonight|today|yesterday)\b", header, re.I))
+
+    def test_synced_agents_describes_stopped_loom_factory(self) -> None:
+        # Source: issue #251 body and 2026-12-25 comment: the Loom factory is stopped.
+        for label, path in (
+            ("templates/public-repo/AGENTS.md", ROOT / "templates" / "public-repo" / "AGENTS.md"),
+            ("AGENTS.md", ROOT / "AGENTS.md"),
+        ):
+            with self.subTest(file=label):
+                header = self._synced_header(path)
+                self.assertIn("Loom factory is stopped", header)
+                self.assertNotIn("`loom:triage` (not ready)", header)
+
 
 EXCLUDED_DOC_DIRS = frozenset(
     {
