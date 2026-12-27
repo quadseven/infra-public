@@ -31,7 +31,7 @@ jobs:
       script-ref: <commit-sha>
 ```
 
-Keep the shared block above the marker in both files. Repo-specific outline headings are warnings. If present, `GEMINI.md` is a single `@AGENTS.md` pointer.
+Keep the shared block above the marker in both files. Repo-specific outline headings are warnings. If present, `GEMINI.md` is a single `@AGENTS.md` pointer. A private repo passes `variant: private` here and to `sync.public-repo-docs.yml`, and carries the work rules alone.
 
 | Workflow | Run on PRs by | Tested by |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Keep the shared block above the marker in both files. Repo-specific outline head
 | [`_reusable.leak-scan.yml`](#reusableleak-scanyml) | `self-leak-scan.yml` | `leak_scan_steps_test.py` |
 | [`_reusable.size-ratchet.yml`](#reusablesize-ratchetyml) | - | `size_ratchet_test.py` |
 | [`_reusable.smoke-test.yml`](#reusablesmoke-testyml) | `canary.smoke-test.yml` | - |
-| [`_reusable.template-drift.yml`](#reusabletemplate-driftyml) | `self-template-drift.yml` | `template_drift_test.py` |
+| [`_reusable.template-drift.yml`](#reusabletemplate-driftyml) | `self-template-drift.yml` | `sync_docs_steps_test.py`, `template_drift_test.py` |
 | [`_reusable.upstream-drift-check.yml`](#reusableupstream-drift-checkyml) | `canary.upstream-drift-check.yml` | `workflow_hygiene_test.py` |
 | [`build.container-multiarch.yml`](#buildcontainer-multiarchyml) | `canary.ship-python.yml` | - |
 | [`build.container.yml`](#buildcontaineryml) | `canary.build-container.yml` | - |
@@ -188,13 +188,14 @@ Run on PRs by: `canary.smoke-test.yml`. Tested by: nothing in this repository.
 
 _reusable - shared documentation check. Source: [`.github/workflows/_reusable.template-drift.yml`](../.github/workflows/_reusable.template-drift.yml).
 
-Run on PRs by: `self-template-drift.yml`. Tested by: `.github/scripts/template_drift_test.py`.
+Run on PRs by: `self-template-drift.yml`. Tested by: `.github/scripts/sync_docs_steps_test.py`, `.github/scripts/template_drift_test.py`.
 
 ### Inputs
 
 | Name | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `script-ref` | string | yes |  | Full commit SHA of the canonical templates and check script. Use the same SHA as the workflow pin. |
+| `variant` | string | no | `public` | public checks both files against templates/public-repo. private checks the work rules alone, cut from the same template. |
 | `runner` | string | no | `ubuntu-latest` | Runner label. Requires python3. |
 | `timeout-minutes` | number | no | `5` | Job timeout. |
 
@@ -481,6 +482,7 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/sync_docs
 | `runner` | string | no | `ubuntu-latest` | Runner label/pool (caller picks per tier policy). |
 | `branch` | string | no | `chore/sync-public-repo-docs` | Branch name used for the sync PR. |
 | `pr_label` | string | no | `chore` | Label applied to the opened PR. Skipped silently if the label doesn't exist in the target repo. |
+| `variant` | string | no | `public` | public syncs both files from templates/public-repo. private syncs the work rules alone, cut from the same template. |
 
 ### Secrets
 

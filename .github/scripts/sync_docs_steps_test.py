@@ -29,7 +29,9 @@ Run: python3 .github/scripts/sync_docs_steps_test.py
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -121,6 +123,93 @@ class SyncScan(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("leak scanner was not fetched", done.stdout)
 # fmt: on
+
+
+class Variants(unittest.TestCase):
+    """`Diff and stage update` for both variants (infra-public#252), run as
+    written, then judged by the shared documentation check itself: what the
+    sync writes is what the check accepts."""
+
+    ROOT = HERE.parents[1]
+    MARKER = "<!-- repo-specific below -->\n"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.target = self.work / "target"
+        self.target.mkdir()
+        canonical = self.work / "canonical"
+        shutil.copytree(self.ROOT / "templates", canonical / "templates")
+        git(canonical, "init", "-q", "-b", "main")
+        git(canonical, "add", ".")
+        git(canonical, "commit", "-qm", "templates")
+
+    def stage(self, variant: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        out = self.work / "github_output"
+        out.write_text("")
+        script = step_script("Diff and stage update", WORKFLOW.read_text())
+        done = run(script, {"VARIANT": variant, "GITHUB_OUTPUT": str(out)}, cwd=str(self.work))
+        return done, out.read_text()
+
+    def drift(self, variant: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(HERE / "template_drift.py"), "--variant", variant,
+             "--templates", str(self.work / "canonical/templates/public-repo"), "--target", str(self.target)],
+            capture_output=True, text=True, timeout=30,
+        )
+
+    def test_a_synced_repo_passes_the_check_of_its_own_variant_only(self):
+        for variant, other in (("public", "private"), ("private", "public")):
+            for name in ("AGENTS.md", "CLAUDE.md"):
+                (self.target / name).unlink(missing_ok=True)
+            done, out = self.stage(variant)
+            self.assertEqual((done.returncode, out), (0, "changed=true\n"), done.stdout + done.stderr)
+            passed = self.drift(variant)
+            self.assertEqual(passed.returncode, 0, passed.stdout)
+            self.assertEqual(self.drift(other).returncode, 1)
+            self.assertEqual(self.stage(variant)[1], "changed=false\n")
+
+    def test_a_private_sync_keeps_the_repos_own_part(self):
+        own = "## Layout\n\nOurs.\n"
+        (self.target / "AGENTS.md").write_text("# Old hand copy\n" + self.MARKER + own)
+        done, out = self.stage("private")
+        self.assertEqual((done.returncode, out), (0, "changed=true\n"), done.stdout + done.stderr)
+        text = (self.target / "AGENTS.md").read_text()
+        self.assertTrue(text.endswith(self.MARKER + own))
+        self.assertNotIn("Old hand copy", text)
+        self.assertEqual(self.drift("private").returncode, 0)
+
+    def test_a_private_file_without_the_marker_is_left_alone(self):
+        (self.target / "AGENTS.md").write_text("# Hand copy\n")
+        done, _ = self.stage("private")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("::warning title=AGENTS.md not synced::", done.stdout)
+        self.assertEqual((self.target / "AGENTS.md").read_text(), "# Hand copy\n")
+
+    def test_an_unknown_variant_stops_the_sync(self):
+        done, out = self.stage("secret")
+        self.assertEqual((done.returncode, out), (1, ""), done.stdout + done.stderr)
+        self.assertIn("::error::variant must be public or private", done.stdout)
+
+    def test_the_variant_defaults_to_public_in_both_workflows(self):
+        for name in ("sync.public-repo-docs.yml", "_reusable.template-drift.yml"):
+            text = (HERE.parent / "workflows" / name).read_text()
+            block = re.search(r"^      variant:\n((?:        .*\n)+)", text, re.M)
+            self.assertIsNotNone(block, name)
+            self.assertRegex(block[1], r'default: "?public"?\n')
+
+    def test_the_pr_text_names_the_private_rules(self):
+        git(self.target, "init", "-q", "-b", "main")
+        git(self.target, "commit", "-q", "--allow-empty", "-m", "base")
+        self.stage("private")
+        prepare = step_script(PREPARE, WORKFLOW.read_text())
+        done = run(prepare, {"BRANCH": "b", "VARIANT": "private"}, cwd=str(self.target))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        body = (self.work / "pr-body.txt").read_text()
+        self.assertIn("shared work rules", body)
+        self.assertNotIn("public repo's issues", body)
+        self.assertIn("## Acceptance criteria", body)
 
 
 STEP_HEAD = re.compile(r"^      - name: (.+)$", re.M)

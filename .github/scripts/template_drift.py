@@ -5,6 +5,12 @@ import re
 from pathlib import Path
 
 MARKER = b"<!-- repo-specific below -->"
+VARIANTS = ("public", "private")
+# The private variant is the public template from this heading down, without
+# the one bullet about public runners. sync.public-repo-docs.yml cuts the
+# same text in bash; sync_docs_steps_test.py holds the two together.
+WORK_RULES = b"## How work moves here"
+PUBLIC_ONLY = b"- Runners: this repo is public"
 OUTLINE = ("Layout", "Commands", "Checks", "Traps", "Deploy", "Ownership")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
@@ -17,6 +23,21 @@ def split_shared(data: bytes) -> tuple[bytes, bytes]:
         if line.rstrip(b"\r\n") == MARKER:
             return b"".join(lines[:index]), b"".join(lines[index + 1:])
     raise ValueError("missing shared block marker")
+
+
+def render(templates: Path, name: str, variant: str) -> bytes:
+    """One shared file as a repo of this variant carries it."""
+    public = (templates / name).read_bytes()
+    if variant == "public":
+        return public
+    private = (templates.parent / "private-repo" / name).read_bytes()
+    if name != "AGENTS.md":
+        return private
+    lines = public.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.rstrip(b"\r\n") == WORK_RULES:
+            return private + b"".join(rule for rule in lines[index:] if not rule.startswith(PUBLIC_ONLY))
+    raise ValueError(f"no line reads {WORK_RULES.decode()!r}")
 
 
 def headings(text: str):
@@ -47,18 +68,14 @@ def headings(text: str):
         previous = line.strip() if not line.startswith(("    ", "\t", "<!--")) else ""
 
 
-def read_shared(path: Path) -> tuple[bytes, bytes]:
-    try:
-        return split_shared(path.read_bytes())
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"{path.name}: {exc}") from exc
-
-
-def check(templates: Path, target: Path) -> list[str]:
+def check(templates: Path, target: Path, variant: str = "public") -> list[str]:
     errors = []
     for name in ("AGENTS.md", "CLAUDE.md"):
-        expected, _ = read_shared(templates / name)
-        shared, local = read_shared(target / name)
+        try:
+            expected, _ = split_shared(render(templates, name, variant))
+            shared, local = split_shared((target / name).read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{name}: {exc}") from exc
         if shared != expected:
             errors.append(f"{name}: shared block differs from pinned template")
         if name == "CLAUDE.md" and local.strip():
@@ -82,9 +99,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--templates", required=True, type=Path)
     parser.add_argument("--target", required=True, type=Path)
+    parser.add_argument("--variant", choices=VARIANTS, default="public")
     args = parser.parse_args()
     try:
-        errors = check(args.templates, args.target)
+        errors = check(args.templates, args.target, args.variant)
     except (OSError, ValueError) as exc:
         print(f"Documentation check failed: {exc}")
         return 1
