@@ -74,7 +74,7 @@ request. `reusable_docs.py` generates the reference page from the workflows.
 | `check.issue-close-completeness.yml` | reopen an issue closed as completed while its checkboxes are unticked |
 | `ticket-evidence.yml` | tick a ticket's boxes from the quoted evidence of a PR merged into the default branch (in a stack, put the evidence into the PR that lands there) or an allowed evidence comment; when no box is left, a closing keyword or a comment closes it, while `Refs` and `Part of` only tick; run recorded `Proof:` commands after a deploy or on a schedule and tick the boxes they prove, and keep one open issue while those runs fail; note a new ticket whose box names no proof |
 | `_reusable.template-drift.yml` | check shared documentation against pinned templates on each pull request |
-| `sync.public-repo-docs.yml` | open a PR that syncs a repo's `AGENTS.md`/`CLAUDE.md` with `templates/public-repo/` |
+| `sync.public-repo-docs.yml` | open a PR that syncs a repo's `AGENTS.md`/`CLAUDE.md` with `templates/public-repo/`, or with its work rules alone (`variant: private`) |
 
 ## Run and test locally
 
