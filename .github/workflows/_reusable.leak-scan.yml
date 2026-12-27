@@ -156,7 +156,7 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: "pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch), all hits redacted; for a scheduled sweep."
+        description: "pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch); for a scheduled sweep."
         required: false
         type: string
         default: "pr"
@@ -166,7 +166,7 @@ on:
         type: string
         default: ""
       deny-list-ssm-param:
-        description: "SSM parameter holding terms with no generic shape (products, projects, people), ONE TERM PER LINE (a full name is one term; blank lines and # comments are ignored). A hit on a deny-list term is redacted in the log, never echoed. Empty = generic shapes only. When set, the aws-role-arn secret is REQUIRED and an unreadable parameter, or one with no active term, fails the check."
+        description: "SSM parameter holding terms with no generic shape (products, projects, people), ONE TERM PER LINE (a full name is one term; blank lines and # comments are ignored). A hit is logged as a place and a rule, never echoed. Empty = generic shapes only. When set, the aws-role-arn secret is REQUIRED and an unreadable parameter, or one with no active term, fails the check."
         required: false
         type: string
         default: ""
@@ -480,13 +480,9 @@ jobs:
           EXTRA_REFS: ${{ inputs.allowed-repo-refs }}
           DENY_PARAM: ${{ steps.deny.outputs.param }}
           PERSONAL_DATA: ${{ inputs.personal-data }}
-          # Attacker-controlled text, for whichever event fired - exactly one
-          # of the two pairs below is populated by GitHub. Written to a file
-          # below and never interpolated into a command.
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
+          # The title and body are NOT values here: the runner prints a step's
+          # env into the log, which is public and outlives an edit of the
+          # text. The step reads them from the event file instead.
         run: |
           set -euo pipefail
 
@@ -510,7 +506,7 @@ jobs:
           fi
 
           if [ "$MODE" = "full-tree" ]; then
-            # Every tracked file and path; hits redacted by the scanner.
+            # Every tracked file and path.
             # Exit 2 (nothing listed, unreadable file) stays 2.
             rc_tree=0
             echo "--- full tree ---"
@@ -535,7 +531,16 @@ jobs:
             ( cd _repo && python3 "$SCANNER" "${diff_args[@]}" "${args[@]}" ) || rc_diff=$?
           fi
 
-          printf '%s\n%s\n' "${PR_TITLE}${ISSUE_TITLE}" "${PR_BODY}${ISSUE_BODY}" > "$RUNNER_TEMP/text.md"
+          # The title is line 1 and the body follows. A pull request or an issue
+          # always has a title, so an event without one is a failure to read,
+          # and jq's own message, which can quote its input, is not shown.
+          if ! jq -er '(.pull_request // .issue)
+              | if (.title | type) == "string" then .title, (.body // "") else error end' \
+              "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/text.md" 2> /dev/null; then
+            echo "::error::the title and body could not be read from the event file. Failing closed."
+            echo "worst=2" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           rc_text=0
           echo "--- title and body ---"
@@ -598,12 +603,12 @@ jobs:
             exit 0
           fi
 
-          # Scanner lines look like "  <file>:<line>  [<rule>] <match> - <why>".
+          # Scanner lines look like "  <file>:<line>  [<rule>] - <why>".
           # text.md is the title on line 1 and the body after it. Only the
           # line and rule reach the comment, never the match: a comment is
           # mailed to every subscriber and keeps its edit history, so quoting
           # the match would spread the very text the filer is about to remove.
-          # The match stays in the run log.
+          # The run log does not hold the match either.
           findings=""
           re='^  [^ ]+:([0-9]+)  \[([A-Za-z0-9_-]+)\] '
           while IFS= read -r line; do
@@ -620,7 +625,7 @@ jobs:
           # shellcheck disable=SC2016  # single-quoted on purpose: the backticks are literal markdown, nothing here should expand
           intro=':warning: **Leak scan found a possible private-infrastructure identifier in the title or body of this issue.**'
           # shellcheck disable=SC2016  # as above
-          advice='This repo is public - see `templates/public-repo/AGENTS.md`. The matched text is in the run log linked below. Edit the issue to describe each one generically (by role, not by hostname/repo-name/person), or mark a deliberate, reviewed exception with `leak-guard-allow` on that line. Editing the issue re-runs this check; this comment updates in place and goes away once the issue scans clean.'
+          advice='This repo is public - see `templates/public-repo/AGENTS.md`. Each line and the rule it breaks are listed above. Edit the issue to describe each one generically (by role, not by hostname/repo-name/person), or mark a deliberate, reviewed exception with `leak-guard-allow` on that line. Editing the issue re-runs this check; this comment updates in place and goes away once the issue scans clean.'
           msg="${marker}
           ${intro}
 
