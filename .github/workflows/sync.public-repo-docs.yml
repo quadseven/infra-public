@@ -131,10 +131,10 @@ jobs:
             canon="canonical/$src"
             if [ "$VARIANT" = private ] && [ "$f" = AGENTS.md ]; then
               # The same cut as render() in template_drift.py: the private
-              # heading, then the work rules without the public-only lines.
+              # heading, then the work rules without the public runners bullet.
               {
                 cat "$canon"
-                sed -n '/^## How work moves here$/,$p' canonical/templates/public-repo/AGENTS.md | grep -vF 'this repo is public'
+                sed -n '/^## How work moves here$/,$p' canonical/templates/public-repo/AGENTS.md | sed '/^- Runners: this repo is public/d'
               } > private-agents.md
               canon=private-agents.md
             fi

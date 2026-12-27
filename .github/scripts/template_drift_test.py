@@ -96,7 +96,8 @@ class PrivateVariantTest(unittest.TestCase):
     same template file and put under the private heading."""
 
     HEAD = "# How this repository works\n\nShared rules.\n\n"
-    RULES = "## How work moves here\n\nClaim first.\n"
+    # The second rule quotes the phrase of the bullet that is cut, and stays.
+    RULES = "## How work moves here\n\nClaim first.\n- Never write that this repo is public.\n"
     PUBLIC_ONLY = "- Runners: this repo is public, so jobs are free.\n"
     POINTER = "# Read first\n\nThis repository is private.\n" + MARKER
 
@@ -165,10 +166,11 @@ class RealTemplateTest(unittest.TestCase):
         self.assertEqual(titles, every[every.index("How work moves here"):])
         self.assertNotRegex(text, r"(?i)this repo(sitory)? is public")
         self.assertTrue(text.endswith(MARKER))
-        # Nothing but the public-only lines is lost from the rules.
-        rules = public[public.index("## How work moves here\n"):]
-        lost = [line for line in rules.splitlines() if line not in text.splitlines()]
-        self.assertTrue(all("this repo is public" in line for line in lost), lost)
+        # Exactly one line is lost from the rules: the public runners bullet.
+        rules = public[public.index("## How work moves here\n"):].splitlines()
+        kept = text[text.index("## How work moves here\n"):].splitlines()
+        [runners] = [line for line in rules if line.startswith("- Runners: ")]
+        self.assertEqual(kept, [line for line in rules if line != runners])
 
     def test_the_private_render_is_public_safe(self):
         scanner = SCRIPT.with_name("check_private_leaks.py")

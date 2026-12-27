@@ -7,10 +7,10 @@ from pathlib import Path
 MARKER = b"<!-- repo-specific below -->"
 VARIANTS = ("public", "private")
 # The private variant is the public template from this heading down, without
-# the lines that say the repo is public. sync.public-repo-docs.yml cuts the
+# the one bullet about public runners. sync.public-repo-docs.yml cuts the
 # same text in bash; sync_docs_steps_test.py holds the two together.
 WORK_RULES = b"## How work moves here"
-PUBLIC_ONLY = b"this repo is public"
+PUBLIC_ONLY = b"- Runners: this repo is public"
 OUTLINE = ("Layout", "Commands", "Checks", "Traps", "Deploy", "Ownership")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
@@ -36,7 +36,7 @@ def render(templates: Path, name: str, variant: str) -> bytes:
     lines = public.splitlines(keepends=True)
     for index, line in enumerate(lines):
         if line.rstrip(b"\r\n") == WORK_RULES:
-            return private + b"".join(rule for rule in lines[index:] if PUBLIC_ONLY not in rule)
+            return private + b"".join(rule for rule in lines[index:] if not rule.startswith(PUBLIC_ONLY))
     raise ValueError(f"no line reads {WORK_RULES.decode()!r}")
 
 
