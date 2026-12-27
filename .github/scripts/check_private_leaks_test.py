@@ -440,7 +440,7 @@ class DiffSemantics(unittest.TestCase):
         leaking = text + "+the new host is 10.1.2.4\n"  # leak-guard-allow: fixture
         found = hits(leaking, diff_mode=True)
         self.assertEqual(len(found), 1, found)
-        self.assertIn(":4 ", found[0])
+        self.assertIn("t:12  [", found[0])  # its line in the new version
 
     def test_markdown_bullet_is_scanned_in_text_mode(self):
         # The same leading `-` that means "removal" in a diff means "bullet" in
@@ -647,20 +647,45 @@ class DenyRuleAnchoring(unittest.TestCase):
         self.assertIsNone(deny_rule("a.b").search("axb"))
 
 
-class DenyListRedaction(unittest.TestCase):
-    """Findings print to a PUBLIC log. A deny-list hit must never echo the
-    protected term there; a shape hit still shows its match."""
+class NothingIsEchoed(unittest.TestCase):
+    """Findings print to a public log, which keeps what an edit takes out of the
+    text. So a hit is a place and a rule, never the match nor its length."""
 
-    def test_deny_hit_is_redacted(self):
+    ADDED = (
+        "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n"
+        "@@ -4,0 +5,2 @@\n+fine\n+at 10.1.2.3\n"  # leak-guard-allow: fixture
+        "@@ -9 +11 @@ ctx\n-old\n+at 10.1.2.4\n"  # leak-guard-allow: fixture
+    )
+
+    def test_a_listed_term_and_a_shape_are_named_by_rule_only(self):
         rules = RULES + [("deny-list", deny_rule("zyxwv"), "denied")]
-        out = scan("hello zyxwv here", rules, label="t")
-        self.assertEqual(len(out), 1)
-        self.assertNotIn("zyxwv", out[0].lower())
-        self.assertIn("<redacted, 5 chars>", out[0])
+        self.assertEqual(
+            scan("x\nhello zyxwv at 10.1.2.3", rules, label="t"),  # leak-guard-allow: fixture
+            ["  t:2  [rfc1918-ip] - a private-range IP address", "  t:2  [deny-list] - denied"],
+        )
 
-    def test_shape_hit_is_still_shown(self):
-        out = hits("host 10.1.2.3")  # leak-guard-allow: fixture
-        self.assertIn("10.1.2.3", out[0])  # leak-guard-allow: fixture
+    def test_a_rule_that_hits_twice_on_a_line_is_named_once(self):
+        rules = [("deny-list", deny_rule(t), "denied") for t in ("zyxwv", "vwxyz")]
+        self.assertEqual(scan("zyxwv vwxyz zyxwv", rules, label="t"), ["  t:1  [deny-list] - denied"])
+
+    def test_a_diff_hit_names_the_file_and_its_new_line(self):
+        found = hits(self.ADDED, diff_mode=True)
+        self.assertEqual([h.split("  [")[0] for h in found], ["  t docs/a.md:6", "  t docs/a.md:11"])
+
+    def test_context_lines_count_toward_the_line_number(self):
+        text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n one\n two\n+at 10.1.2.3\n"  # leak-guard-allow: fixture
+        self.assertEqual(hits(text, diff_mode=True)[0].split("  [")[0], "  t x:3")
+
+    def test_a_file_name_that_is_a_hit_is_not_the_place_of_another(self):
+        name = "srv" + "-thing-01"
+        found = hits(self.ADDED.replace("docs/a.md", f"docs/{name}.md"), diff_mode=True)
+        self.assertEqual(len(found), 3)
+        for hit in found:
+            self.assertNotIn(name, hit)
+
+    def test_an_added_line_that_looks_like_a_file_header_is_scanned(self):
+        text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+++ at 10.1.2.3\n"  # leak-guard-allow: fixture
+        self.assertEqual(len(hits(text, diff_mode=True)), 1)
 
 
 class CliAgainstRealGit(unittest.TestCase):
@@ -702,7 +727,8 @@ class CliAgainstRealGit(unittest.TestCase):
     def test_seeded_leak_exits_1(self):
         out = self._cli("--diff", f"{self.base}...{self.head}")
         self.assertEqual(out.returncode, 1, out.stderr)
-        self.assertIn("rfc1918-ip", out.stderr)
+        self.assertIn("notes.md:1  [rfc1918-ip]", out.stderr)
+        self.assertNotIn("10.9.8.7", out.stdout + out.stderr)  # leak-guard-allow: fixture
 
     def test_clean_range_exits_0(self):
         out = self._cli("--diff", f"{self.base}...{self.base}")
@@ -735,7 +761,8 @@ class CliAgainstRealGit(unittest.TestCase):
         body.write_text("- deploy touched 192.168.7.7 tonight\n")  # leak-guard-allow: fixture
         out = self._cli("--text-file", str(body))
         self.assertEqual(out.returncode, 1, out.stdout)
-        self.assertIn("rfc1918-ip", out.stderr)
+        self.assertIn("body.md:1  [rfc1918-ip]", out.stderr)
+        self.assertNotIn("192.168.7.7", out.stdout + out.stderr)  # leak-guard-allow: fixture
 
     def test_own_repo_ref_needs_the_flag(self):
         body = self.repo / "ref.md"
@@ -830,7 +857,6 @@ class TreeMode(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stdout)
         self.assertIn("docs/notes.md:2", out.stderr)
         self.assertIn("rfc1918-ip", out.stderr)
-        self.assertIn("<redacted, 8 chars>", out.stderr)
         self.assertNotIn("10.9.8.7", out.stdout + out.stderr)  # leak-guard-allow: fixture
 
     def test_file_name_is_scanned_too(self):
@@ -864,8 +890,8 @@ class TreeMode(unittest.TestCase):
         finally:
             os.chdir(cwd)
         self.assertEqual(len(found), 1)
+        self.assertIn("[deny-list]", found[0])
         self.assertNotIn("zyxwv", found[0])
-        self.assertIn("<redacted, 5 chars>", found[0])
 
     def test_outside_a_git_repo_exits_2(self):
         with tempfile.TemporaryDirectory() as bare:
@@ -920,7 +946,7 @@ class PersonalData(unittest.TestCase):
         hits = self.hits("owner = pat.synthetic@corp.invalid")
         self.assertEqual(len(hits), 1)
         self.assertNotIn("pat.synthetic", hits[0])
-        self.assertIn("redacted", hits[0])
+        self.assertIn("[personal-deny-list]", hits[0])
 
     def test_household_street_is_refused(self):
         self.assertEqual(len(self.hits("ship to 742 evergreen terrace")), 1)
@@ -976,7 +1002,7 @@ class PersonalData(unittest.TestCase):
         ):
             hits = scan(line, RULES, label="t")
             self.assertEqual(len(hits), 1, line)
-            self.assertIn("redacted", hits[0], line)
+            self.assertNotIn(line, hits[0])
 
     def test_ordinals_and_state_codes_in_prose_are_not_addresses(self):
         for line in (
