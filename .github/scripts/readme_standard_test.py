@@ -208,6 +208,9 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
                 ]
                 self.assertEqual(pr_h2, ["## Pull requests"])
                 self.assertNotIn("`Grug - Chief` reads the PR body.", header)
+                # The review bot's README: agent attribution never exempts the plan.
+                self.assertNotIn("Hunt Plan skipped", header)
+                self.assertIn("Chief applies the same checks to every author", header)
 
     def test_synced_agents_has_no_em_dashes_or_dated_words(self) -> None:
         # Source: issue #251 criterion 3 (no em dashes and no dated words).
@@ -229,6 +232,8 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
             with self.subTest(file=label):
                 header = self._synced_header(path)
                 self.assertIn("Loom factory is stopped", header)
+                self.assertIn("stopped on 2026-12-04", header)
+                self.assertIn("The factory's `loom:*` labels are leftovers while it is stopped.", header)
                 self.assertNotIn("`loom:triage` (not ready)", header)
 
 
