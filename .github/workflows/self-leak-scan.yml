@@ -1,4 +1,7 @@
 name: leak-scan
+# The default run name is the title of the issue or pull request, which this run is
+# here to check, and it stays after an edit.
+run-name: leak-scan
 
 # Thin caller for this repo's own reusable leak scan - infra-public eats its
 # own cooking before any other repo is asked to adopt it, the same way
@@ -36,7 +39,7 @@ name: leak-scan
 # would make every issue scan fail closed on an AccessDenied. The parameter is
 # therefore set on pull_request only, and issue runs keep the generic shapes.
 # The terms never live in this repo, the log shows only how many were
-# loaded, and a hit is redacted. A fork PR gets no secrets, so the scan fails
+# loaded, and a hit names its place and rule only. A fork PR gets no secrets, so the scan fails
 # closed there rather than running without the list.
 
 on:
