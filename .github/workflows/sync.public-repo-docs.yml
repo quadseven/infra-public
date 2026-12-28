@@ -270,9 +270,9 @@ jobs:
 
           ## Acceptance criteria
 
-          - [ ] AGENTS.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
-          - [ ] CLAUDE.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
-          - [ ] Nothing from a marker line down, and no other file in this repo, is touched
+          - AGENTS.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
+          - CLAUDE.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
+          - Nothing from a marker line down, and no other file in this repo, is touched
 
           ## Out of scope
 

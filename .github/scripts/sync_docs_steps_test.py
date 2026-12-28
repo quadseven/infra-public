@@ -94,6 +94,14 @@ class SyncScan(unittest.TestCase):
         # Both halves ran: the diff and the PR text are each reported clean.
         self.assertEqual(done.stdout.count("leak guard: clean"), 2, done.stdout)
 
+    def test_the_pr_text_holds_no_open_box(self):
+        """Nobody ticks a generated text, and a pull request with an open box is not merged."""
+        self.sync("# Agents\n\nNew policy.\n")
+        body = (self.work / "pr-body.txt").read_text()
+        criteria = body.split("## Acceptance criteria\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(len(re.findall(r"^- \S", criteria, re.M)), 3)
+        self.assertNotRegex(body, r"\[\s\]")
+
     def test_a_leak_in_the_synced_diff_is_refused(self):
         done = self.sync("# Agents\n\nSee 10.1.2.3 for details.\n")  # leak-guard-allow: fixture
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
