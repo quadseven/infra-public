@@ -11,6 +11,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const E = require("./evidence.js");
 
 const WORKFLOW = path.join(__dirname, "..", "..", "workflows", "ticket-evidence.yml");
 const SCRIPTS = path.join(__dirname, "..");
@@ -47,17 +48,21 @@ function workspace() {
 
 const TICKET_BODY = "## Acceptance criteria\n\n- [ ] Box one\n- [ ] Box two\n";
 
-async function run(payload, { issues = {}, allowed = "" } = {}) {
-  const calls = { update: [], createComment: [], addLabels: [], info: [], notice: [] };
+async function run(payload, { issues = {}, allowed = "", comments = [] } = {}) {
+  const calls = { update: [], createComment: [], updateComment: [], addLabels: [], info: [], notice: [] };
   const github = {
     rest: {
       issues: {
         get: async ({ issue_number }) => ({ data: issues[issue_number] }),
         update: async (a) => calls.update.push(a),
+        listComments: async () => comments,
         createComment: async (a) => calls.createComment.push(a),
+        updateComment: async (a) => calls.updateComment.push(a),
         addLabels: async (a) => calls.addLabels.push(a),
       },
     },
+    // The real paginate returns the items, not the page around them.
+    paginate: async (fn, params) => fn(params),
   };
   const context = { payload, eventName: payload.pull_request ? "pull_request" : "issue_comment", repo: { owner: "o", repo: "r" } };
   const core = { info: (m) => calls.info.push(m), notice: (m) => calls.notice.push(m), warning: () => {} };
@@ -257,4 +262,81 @@ test("a merged pull request from a member records its proof right after the mark
   const { proofs } = E.readPending([{ user: { login: E.WORKFLOW_LOGIN, type: "Bot" }, body: posted }], E.WORKFLOW_LOGIN);
   assert.deepEqual(proofs.map((p) => p.text), ["Box two"]);
   assert.deepEqual(c.addLabels[0].labels, [E.PROOF_LABEL]);
+});
+
+// --- one living evidence comment per ticket ----------------------------------
+
+const BOT = { login: E.WORKFLOW_LOGIN, type: "Bot" };
+const PROOF = "#7\n- [ ] Box two\n  Proof: `dig +short example.com`";
+const MEMBER = { user: { login: "m", type: "User" }, author_association: "MEMBER" };
+
+test("a merge whose boxes were ticked before the run leaves no comment", async () => {
+  const body = TICKET_BODY.replace("[ ] Box one", "[x] Box one");
+  const c = await run(merged(section(ONE)), { issues: { 7: ticket({ body }) } });
+  assert.equal(c.update.length + c.createComment.length + c.updateComment.length, 0);
+  assert.match(c.info.at(-1), /#7: ticked 0, pending 0, refused 0; open/);
+});
+
+test("a second merge edits the evidence comment of the first, newest on top, and posts none", async () => {
+  const first = await run(merged(section(ONE)), { issues: { 7: ticket() } });
+  assert.equal(first.createComment.length, 1);
+  const comments = [{ id: 41, user: BOT, body: first.createComment[0].body }];
+  const body = TICKET_BODY.replace("[ ] Box one", "[x] Box one");
+  const c = await run(merged(section("#7\n- [x] Box two\n  Evidence: test_two passed"), { number: 6 }), { issues: { 7: ticket({ body }) }, comments });
+  assert.equal(c.createComment.length, 0);
+  assert.equal(c.updateComment.length, 1);
+  assert.equal(c.updateComment[0].comment_id, 41);
+  const text = c.updateComment[0].body;
+  assert.ok(text.startsWith("<!-- ticket-evidence v1 -->\n"));
+  assert.ok(text.indexOf("pull request #6") > 0 && text.indexOf("pull request #6") < text.indexOf("pull request #5"));
+  assert.equal(text.split("<!--").length, 2, "one marker, not one per part");
+});
+
+test("a refused box still speaks, in the living comment when there is one", async () => {
+  const quote = merged(section("#7\n- [x] Box three\n  Evidence: test_three passed"));
+  const alone = await run(quote, { issues: { 7: ticket() } });
+  assert.match(alone.createComment[0].body, /Box three: no ticket box has this exact text/);
+  const comments = [{ id: 41, user: BOT, body: `${E.MARKER}\n\nTicket evidence from an earlier run.` }];
+  const c = await run(quote, { issues: { 7: ticket() }, comments });
+  assert.match(c.updateComment[0].body, /Box three: no ticket box has this exact text[\s\S]*earlier run/);
+});
+
+test("an edit keeps the proofs the old comment recorded and adds the new one", async () => {
+  const first = await run(merged(section(PROOF), MEMBER), { issues: { 7: ticket() } });
+  const comments = [{ id: 41, user: BOT, body: first.createComment[0].body }];
+  const next = "#7\n- [ ] Box one\n  Proof: `dig +short example.org`";
+  const c = await run(merged(section(next), MEMBER), { issues: { 7: ticket() }, comments });
+  const { proofs } = E.readPending([{ user: BOT, body: c.updateComment[0].body }], E.WORKFLOW_LOGIN);
+  assert.deepEqual(proofs, [
+    { text: "Box two", proof: "`dig +short example.com`" },
+    { text: "Box one", proof: "`dig +short example.org`" },
+  ]);
+});
+
+test("only the workflow's own newest evidence comment is edited", async () => {
+  const body = `${E.MARKER}\n\nTicket evidence from x.`;
+  const foreign = [
+    { id: 1, user: { login: "m", type: "User" }, body },
+    { id: 2, user: { login: E.WORKFLOW_LOGIN, type: "User" }, body },
+    { id: 3, user: BOT, body: "<!-- ticket-evidence:filing -->\nx" },
+    { id: 4, user: BOT, body: "<!-- ticket-evidence:proof-failed 0123456789abcdef -->\nx" },
+  ];
+  const none = await run(merged(section(ONE)), { issues: { 7: ticket() }, comments: foreign });
+  assert.deepEqual([none.createComment.length, none.updateComment.length], [1, 0]);
+  const two = [...foreign, { id: 5, user: BOT, body }, { id: 6, user: BOT, body }];
+  const c = await run(merged(section(ONE)), { issues: { 7: ticket() }, comments: two });
+  assert.deepEqual(c.updateComment.map((u) => u.comment_id), [6]);
+});
+
+test("a long comment drops its oldest parts and never the recorded proofs", () => {
+  const old = E.evidenceComment({ source: "the oldest run", result: { ticked: [], refused: [], pending: [{ text: "Live box", proof: "`dig +short example.com`" }] }, decision: { why: "w" } });
+  let comment = { id: 9, user: BOT, body: old };
+  for (let i = 0; i < 40; i++) {
+    const text = `${E.MARKER}\n\nTicket evidence from run ${i}. ${"x".repeat(3000)}`;
+    comment = { ...comment, body: E.livingComment([comment], E.WORKFLOW_LOGIN, text).body };
+  }
+  assert.ok(comment.body.length < 65536);
+  assert.match(comment.body, /from run 39\./);
+  assert.doesNotMatch(comment.body, /the oldest run|from run 0\./);
+  assert.deepEqual(E.readPending([comment], E.WORKFLOW_LOGIN).proofs, [{ text: "Live box", proof: "`dig +short example.com`" }]);
 });
