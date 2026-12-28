@@ -95,8 +95,8 @@ test("a box in an exempt section is never matched", () => {
 });
 
 test("an unticked quote with a Proof line is a pending proof", () => {
-  const r = E.applyEvidence(TICKET, [{ text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh run list`" }], { allowProofs: true });
-  assert.deepEqual(r.pending, [{ text: "The guard runs on the deployed runner", proof: "`gh run list`" }]);
+  const r = E.applyEvidence(TICKET, [{ text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh pr checks 3`" }], { allowProofs: true });
+  assert.deepEqual(r.pending, [{ text: "The guard runs on the deployed runner", proof: "`gh pr checks 3`" }]);
   assert.equal(r.body, TICKET);
 });
 
@@ -168,14 +168,14 @@ test("a ticket with no boxes does not close", () => {
 test("the evidence comment carries the marker, the source and every outcome", () => {
   const r = E.applyEvidence(TICKET, [
     ...ALL.slice(0, 1),
-    { text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh run list`" },
+    { text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh pr checks 3`" },
     { text: "Nope", ticked: true, evidence: "e", proof: "" },
   ], { allowProofs: true });
   const text = E.evidenceComment({ source: "merged pull request #5, merge abc", result: r, decision: E.closeDecision({ kind: "closes", body: r.body }) });
   assert.ok(text.startsWith(E.MARKER));
   assert.match(text, /merged pull request #5, merge abc/);
   assert.match(text, /- \[x\] The parser keeps a box split\n {2}Evidence: test_split passed/);
-  assert.match(text, /Proof: `gh run list`/);
+  assert.match(text, /Proof: `gh pr checks 3`/);
   assert.match(text, /Nope: no ticket box has this exact text/);
   assert.match(text, /Left open: 2 box\(es\) are still open\./);
   assert.doesNotMatch(text, /—/);
