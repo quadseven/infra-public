@@ -18,6 +18,8 @@ const WORKFLOW = path.join(__dirname, "..", "..", "workflows", "check.issue-clos
 const PARSE = path.join(__dirname, "parse.js");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
+const OWNER = { login: "o", type: "User" };
+
 /** The text of the `script: |` block, dedented. Throws if it is not found. */
 function extractScript(yaml) {
   const lines = yaml.split("\n");
@@ -42,7 +44,7 @@ function workspace() {
   return root;
 }
 
-async function run(issue, { existingComments = [] } = {}) {
+async function run(issue, { existingComments = [], sender, owner = OWNER, closer = null } = {}) {
   const calls = { update: [], createComment: [], updateComment: [], addLabels: [], info: [], warning: [] };
   const github = {
     rest: {
@@ -55,8 +57,13 @@ async function run(issue, { existingComments = [] } = {}) {
       },
     },
     paginate: async (fn, params) => fn(params),
+    graphql: async (query, variables) => {
+      assert.deepEqual(variables, { owner: "o", repo: "r", number: 7 });
+      if (closer instanceof Error) throw closer;
+      return { repository: { issue: { timelineItems: { nodes: closer === "unread" ? [] : [{ closer }] } } } };
+    },
   };
-  const context = { payload: { issue }, repo: { owner: "o", repo: "r" } };
+  const context = { payload: { issue, sender, repository: { owner } }, repo: { owner: "o", repo: "r" } };
   const core = { info: (m) => calls.info.push(m), warning: (m) => calls.warning.push(m) };
   const root = workspace();
   process.env.GITHUB_WORKSPACE = root;
@@ -90,6 +97,34 @@ test("an open box reopens the ticket, whatever its labels", async () => {
   for (const name of ["force-close", "wontfix", "Force-Close"]) {
     const c = await run(issue("- [ ] open", { labels: [{ name }] }));
     assert.deepEqual(c.update.map((u) => u.state), ["open"], name);
+  }
+});
+
+// The owner alone decides which ticket is dead, so a close by the owner's own hand stands.
+test("a close by the repository owner's own hand stands, open box or not", async () => {
+  for (const state_reason of ["completed", "not_planned", "duplicate"]) {
+    const c = await run(issue("- [ ] open", { state_reason }), { sender: OWNER });
+    assert.equal(c.update.length + c.createComment.length + c.addLabels.length, 0, state_reason);
+    assert.match(c.info[0], /owner/);
+  }
+});
+
+test("every other close with an open box reopens", async () => {
+  const cases = {
+    "a merge by the owner": { sender: OWNER, closer: { __typename: "PullRequest" } },
+    "a commit by the owner": { sender: OWNER, closer: { __typename: "Commit" } },
+    "an app": { sender: { login: "agent[bot]", type: "Bot" } },
+    "an app that has the owner's name": { sender: { login: "o", type: "Bot" } },
+    "another person": { sender: { login: "someone", type: "User" } },
+    "no sender": {},
+    "an organization owns the repository": { sender: { login: "o", type: "User" }, owner: { login: "o", type: "Organization" } },
+    "the close cannot be read": { sender: OWNER, closer: new Error("HTTP 502") },
+    "the close is not in the answer": { sender: OWNER, closer: "unread" },
+  };
+  for (const [name, opts] of Object.entries(cases)) {
+    const c = await run(issue("- [ ] open", { state_reason: "not_planned" }), opts);
+    assert.deepEqual(c.update.map((u) => u.state), ["open"], name);
+    assert.equal(c.createComment.length, 1, name);
   }
 });
 

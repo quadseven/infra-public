@@ -2,7 +2,9 @@ name: _reusable · issue-close completeness guard
 
 # Reopens an issue closed while one of its checkboxes is unchecked, whatever
 # the reason of the close: "not planned" and "duplicate" are no exceptions, and
-# neither is a label or a heading such as Out of scope.
+# neither is a label or a heading such as Out of scope. One close stands: that by
+# the repository owner's own hand, because the owner alone decides which ticket is
+# dead. A merge or an app is not that, and a close that cannot be read is reopened.
 # An issue closed as COMPLETED with NO checkbox criteria is not a pass either:
 # the guard examined nothing, so it labels the issue closed-unverified (a
 # label, not a comment: comments email the owner) and does not reopen (an issue without checkboxes is legitimate
@@ -97,6 +99,31 @@ jobs:
               });
               core.warning(`#${issue.number} closed as completed with no checkbox criteria — nothing was verified (labelled ${label})`);
               return;
+            }
+
+            const { sender, repository } = context.payload;
+            const owner = repository && repository.owner;
+            const byOwner = Boolean(sender && owner && sender.type === "User" && owner.type === "User"
+              && sender.login === owner.login);
+            if (byOwner) {
+              // A merge that closes the issue has the same sender, but names its pull request or commit.
+              try {
+                const answer = await github.graphql(
+                  `query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) { issue(number: $number) {
+                      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { closer { __typename } } } }
+                    } }
+                  }`,
+                  { owner: context.repo.owner, repo: context.repo.repo, number: issue.number },
+                );
+                const [event] = answer.repository.issue.timelineItems.nodes;
+                if (event && event.closer === null) {
+                  core.info(`closed by the repository owner's own hand with ${uncheckedItems.length} open item(s) — close stands`);
+                  return;
+                }
+              } catch (error) {
+                core.warning(`cannot read how #${issue.number} was closed: ${error.message}`);
+              }
             }
 
             await github.rest.issues.update({
