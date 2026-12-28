@@ -18,7 +18,7 @@ const BODY = [
   "- [ ] The parser keeps split boxes",
   "  Evidence: test_split_box passes in CI",
   "- [ ] The guard runs on the deployed runner",
-  "  Proof: `gh run list --workflow guard.yml --limit 1`",
+  "  Proof: `gh run view 123 --exit-status`",
   "- [ ] `node --test` passes",
   "- [ ] The page looks right",
   "- [x] Already done with no proof named",

@@ -12,7 +12,7 @@
 //   - [x] The parser keeps a box split over two lines
 //     Evidence: test_multiline_box passed (`node --test` -> `ok 4`)
 //   - [ ] The guard runs on the deployed runner
-//     Proof: `gh run list -R o/r --workflow guard.yml --limit 1`
+//     Proof: `gh run view 123 -R o/r --exit-status`
 //
 // A ticked quote with an `Evidence:` line ticks the ticket box whose text it
 // matches exactly (whitespace collapsed, case folded). An unticked quote with
@@ -453,6 +453,9 @@ const GH_FORMS = [
   ["api"], ["issue", "view"], ["issue", "list"], ["pr", "view"], ["pr", "list"], ["pr", "checks"],
   ["run", "list"], ["run", "view"], ["release", "view"], ["release", "list"],
 ];
+// Reads that exit 0 whatever they find. The exit status is the verdict of a
+// proof, so one of these proves nothing unless its jq filter can fail.
+const GH_ALWAYS_WELL = new Set(["issue view", "issue list", "pr view", "pr list", "run list", "release list"]);
 // gh api flags that send a body or change the method away from GET.
 const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
 // jq primitives that read subprocess environment variables or input streams.
@@ -564,6 +567,24 @@ function validateGhJqArgs(args) {
   return null;
 }
 
+/** True when a jq filter calls `error`, outside its string literals: gh then exits 1. */
+function filterCanFail(filters) {
+  return filters.some((f) => /(?<![.\w])error\b/.test(f.replace(/"(?:[^"\\]|\\.)*"/g, "")));
+}
+
+/** A proof must be able to fail; null when it can. */
+function validateGhVerdict(form, args) {
+  const name = form.join(" ");
+  if (filterCanFail(extractGhJqFilters(args).filters)) return null;
+  if (GH_ALWAYS_WELL.has(name)) {
+    return { ok: false, why: `gh ${name} ends well whatever it finds; give it a --jq filter that calls error when the box is not true` };
+  }
+  if (name === "run view" && !args.includes("--exit-status")) {
+    return { ok: false, why: "gh run view needs --exit-status, or a --jq filter that calls error" };
+  }
+  return null;
+}
+
 function validateGhCommand(argv, args) {
   const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
   if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
@@ -573,6 +594,8 @@ function validateGhCommand(argv, args) {
   }
   const jqErr = validateGhJqArgs(args);
   if (jqErr) return jqErr;
+  const verdictErr = validateGhVerdict(form, args);
+  if (verdictErr) return verdictErr;
   return { ok: true, argv };
 }
 
