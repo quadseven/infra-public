@@ -145,6 +145,10 @@ issue per repo that differs:
   (`ubuntu-latest` against `ubuntu-24.04`, two unlabelled SHAs): a judgment
   call. A judgment call only ever points at the newest value.
 
+A repository checked out at a fixed SHA (`repository:` with `ref:`) is a defect
+when that repository has moved on. If the workflow names files under the
+checkout's `path:`, only a change to one of those files counts.
+
 A run rewrites each open issue in place and closes it once the repo matches.
 The fixture repos under `.github/scripts/fixtures/fleet_drift/` pin each of
 these cases in `fleet_drift_test.py`.

@@ -14,6 +14,7 @@ Run: python3 .github/scripts/fleet_drift_test.py
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import io
@@ -31,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fleet_drift  # noqa: E402
 from fleet_drift import (  # noqa: E402
+    _compare_pin,
     PINS_FILE,
     GitHub,
     analyse,
@@ -712,6 +714,75 @@ class CrossRepoRefPins(unittest.TestCase):
             self.assertIn(f"{n} commit(s) behind {LINTER_REPO}", e.change)
             self.assertIn(f"`ref: {SHA_HEAD}`", e.change)
             self.assertIn(f"`ref: {sha}`", e.change)
+
+    def entries_for(self, workflow: str, changed: dict | None) -> dict:
+        reading = {"head": SHA_HEAD, "behind_by": {SHA_OLD: 8}}
+        if changed is not None:
+            reading["changed"] = changed
+        occs = extract("o/alpha", ".github/workflows/h.yml", workflow)
+        entries, _ = analyse(settings(occs), {LINTER_REPO: reading})
+        return entries
+
+    def test_a_pin_is_behind_only_when_a_file_it_uses_changed(self):
+        # infra-public#230: the report named a pin after every commit of the
+        # library, though the linter itself had not changed.
+        linter = ".github/scripts/workflow_hygiene.py"
+        other = {SHA_OLD: ["AGENTS.md", ".github/scripts/leak_scan_steps_test.py"]}
+        text = hygiene_workflow(SHA_OLD)
+        self.assertEqual(self.entries_for(text, other), {})
+        (e,) = self.entries_for(text, {SHA_OLD: ["AGENTS.md", linter]})["o/alpha"]
+        self.assertEqual((e.kind, e.target), ("defect", SHA_HEAD))
+
+    def test_an_unknown_file_list_or_use_still_counts_every_commit(self):
+        other = {SHA_OLD: ["AGENTS.md"]}
+        text = hygiene_workflow(SHA_OLD)
+        for name, workflow, changed in (
+            ("the reply had no full list", text, None),
+            ("a folder only", text.replace("workflow_hygiene.py", ""), other),
+            ("no path", text.replace("          path: _hygiene\n", ""), other),
+        ):
+            with self.subTest(name):
+                (e,) = self.entries_for(workflow, changed)["o/alpha"]
+                self.assertEqual(e.kind, "defect")
+
+    def test_the_file_is_found_beside_a_line_that_names_only_its_folder(self):
+        text = hygiene_workflow(SHA_OLD).replace(
+            "      - run: python3 _hygiene/.github/scripts/workflow_hygiene.py\n",
+            "      - run: |\n"
+            "          python3 -B - _hygiene/.github/scripts <<'PY'\n"
+            "          out=$(python3 _hygiene/.github/scripts/workflow_hygiene.py)\n",
+        )
+        (pin,) = [o for o in extract("o/a", "w.yml", text) if o.key.startswith("pin:")]
+        self.assertEqual(pin.used, (".github/scripts/workflow_hygiene.py",))
+
+    def test_a_compare_reply_gives_its_files_unless_it_may_be_cut(self):
+        path = f"/repos/{LINTER_REPO}/compare/{SHA_OLD}...{SHA_HEAD}"
+        few = [
+            {"filename": "b.py", "status": "renamed", "previous_filename": "a.py"},
+            {"filename": "c.md", "status": "modified"},
+        ]
+        many = [{"filename": f"f{i}", "status": "added"} for i in range(300)]
+        for files, want in ((few, ["a.py", "b.py", "c.md"]), (many, None)):
+            with self.subTest(len(files)):
+                reply = {"status": "ahead", "ahead_by": 8, "files": files}
+                api = GitHub("tok", FakeAPI({("GET", path): reply}))
+                got = _compare_pin(api, LINTER_REPO, SHA_OLD, SHA_HEAD)
+                self.assertEqual(got, (8, want))
+
+    def test_the_linter_reads_no_other_module_of_this_repo(self):
+        # Its users name this one file, so a helper beside it would change
+        # under their pins without the report seeing it.
+        here = Path(__file__).resolve().parent
+        tree = ast.parse((here / "workflow_hygiene.py").read_text(encoding="utf-8"))
+        names = {
+            a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names
+        }
+        names |= {
+            n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+        }
+        self.assertIn("re", names)
+        beside = {p.stem for p in here.glob("*.py")}
+        self.assertEqual({n.split(".")[0] for n in names} & beside, set())
 
     def test_three_pins_uses_only_generic_placeholder_repos(self):
         disallowed = sorted(set(THREE_PINS) - ALLOWED_FIXTURE_REPOS)

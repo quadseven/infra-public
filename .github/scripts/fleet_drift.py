@@ -20,7 +20,9 @@ Settings read, each keyed so the same thing in two repos compares:
   out another repository (infra-public#204: the canonical hygiene linter is
   pinned this way). `fetch` also reads how far each SHA pin is behind that
   repository's default branch into `_pins.json`; a pin behind it is a
-  defect whatever the majority says, with the head SHA as the change.
+  defect whatever the majority says, with the head SHA as the change. When
+  the workflow names files under the checkout's `path:`, only a change to
+  one of those files puts the pin behind (infra-public#230).
 
 Rules, in the order they decide an entry:
 
@@ -107,9 +109,11 @@ TOOL_DOWNLOAD_RE = re.compile(
 )
 KEEP_RE = re.compile(r"#\s*fleet-drift:\s*keep\b\s*(.*)$")
 STEP_KEY_RE = re.compile(
-    r"""^\s*(repository|ref):\s*['"]?([^'"\s#]+)['"]?\s*(?:#.*)?$"""
+    r"""^\s*(repository|ref|path):\s*['"]?([^'"\s#]+)['"]?\s*(?:#.*)?$"""
 )
 PINS_FILE = "_pins.json"
+# The compare API lists at most this many changed files and does not say so.
+COMPARE_FILES_CAP = 300
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,7 @@ class Occurrence:
     text: str
     ref: str = ""  # the `@ref` of an action pin, so a change can name the SHA
     keep: str = ""  # the reason from a `# fleet-drift: keep` marker on the line
+    used: tuple[str, ...] = ()  # a `pin:`: the pinned repo's files it names
 
 
 @dataclass(frozen=True)
@@ -226,7 +231,19 @@ def _plain_settings(
     return _tool_settings(repo, path, n, line, stripped)
 
 
-def _checkout_pin(repo: str, path: str, step: dict) -> list[Occurrence]:
+def _files_used(text: str, checkout_path: str) -> tuple[str, ...]:
+    """The files a workflow names under the folder of a checkout, by their path
+    in the pinned repository; empty when it names none."""
+    folder = checkout_path.removeprefix("./").strip("/")
+    if not folder or "$" in folder:
+        return ()
+    named = re.findall(
+        rf"(?<![\w.-]){re.escape(folder)}/([\w./-]*[\w-]\.\w+)(?![\w/])", text
+    )
+    return tuple(sorted(set(named)))
+
+
+def _checkout_pin(repo: str, path: str, step: dict, text: str) -> list[Occurrence]:
     """The `ref:` of a checkout step that names another repository, if any."""
     if "repository" not in step or "ref" not in step:
         return []
@@ -234,7 +251,10 @@ def _checkout_pin(repo: str, path: str, step: dict) -> list[Occurrence]:
     value, n, stripped, reason = step["ref"]
     if "$" in target or "$" in value or "{" in value:
         return []
-    return [Occurrence(repo, f"pin:{target}", value, path, n, stripped, value, reason)]
+    used = _files_used(text, step["path"][0]) if "path" in step else ()
+    return [
+        Occurrence(repo, f"pin:{target}", value, path, n, stripped, value, reason, used)
+    ]
 
 
 def extract(repo: str, path: str, text: str) -> list[Occurrence]:
@@ -242,7 +262,7 @@ def extract(repo: str, path: str, text: str) -> list[Occurrence]:
     out: list[Occurrence] = []
     current_action = ""
     action_indent = -1
-    step: dict[str, tuple] = {}  # `repository:`/`ref:` of the current checkout
+    step: dict[str, tuple] = {}  # the current checkout's keys
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.rstrip()
         stripped = line.lstrip()
@@ -250,7 +270,7 @@ def extract(repo: str, path: str, text: str) -> list[Occurrence]:
             continue
         if current_action and len(line) - len(stripped) <= action_indent:
             current_action = ""
-            out.extend(_checkout_pin(repo, path, step))
+            out.extend(_checkout_pin(repo, path, step, text))
             step = {}
         keep = KEEP_RE.search(line)
         reason = (keep.group(1).strip() or "kept") if keep else ""
@@ -267,7 +287,7 @@ def extract(repo: str, path: str, text: str) -> list[Occurrence]:
             found = _plain_settings(repo, path, n, line, stripped, current_action)
             out.extend(replace(o, keep=reason) for o in found)
             continue
-        out.extend(_checkout_pin(repo, path, step))
+        out.extend(_checkout_pin(repo, path, step, text))
         step = {}
         occ = _action_occurrence(repo, path, n, m, stripped)
         if occ is None:
@@ -278,7 +298,7 @@ def extract(repo: str, path: str, text: str) -> list[Occurrence]:
         # A step's keys sit right of its dash (`- uses:`), or level with a
         # bare `uses:`; a line at or left of this column ends the step.
         action_indent = len(m.group(1)) - (0 if stripped.startswith("-") else 1)
-    out.extend(_checkout_pin(repo, path, step))
+    out.extend(_checkout_pin(repo, path, step, text))
     return out
 
 
@@ -435,14 +455,18 @@ def _without_majority(
 
 def _against_head(o: Occurrence, pins: dict) -> Entry | str | None:
     """For a `pin:` occurrence: a defect when `_pins.json` says it is behind
-    the pinned repo's head, None when it is at head, AHEAD (meaning "not
-    decided here") when there is no reading for it."""
+    the pinned repo's head, None when it is at head or when no file the
+    workflow names has changed since, AHEAD (meaning "not decided here") when
+    there is no reading for it."""
     target = o.key.split(":", 1)[1]
     info = pins.get(target) or {}
     behind = (info.get("behind_by") or {}).get(o.value)
     if not isinstance(behind, int):
         return AHEAD
-    if behind == 0:
+    changed = (info.get("changed") or {}).get(o.value)
+    if behind == 0 or (
+        o.used and isinstance(changed, list) and not set(o.used) & set(changed)
+    ):
         return None
     head = info["head"]
     return Entry(
@@ -746,11 +770,22 @@ def _target_head(gh: GitHub, target: str) -> str:
     return gh.call("GET", f"/repos/{target}/commits/{q(branch, safe='')}")["sha"]
 
 
-def _compare_pin(gh: GitHub, target: str, sha: str, head: str) -> int | None:
+def _compare_pin(
+    gh: GitHub, target: str, sha: str, head: str
+) -> tuple[int, list[str] | None] | None:
+    """How many commits `sha` is behind and the files they changed, or None for
+    a SHA that is no ancestor of head. The files are None when the reply lacks
+    the list or may have cut it: then every commit counts."""
     cmp = gh.call("GET", f"/repos/{target}/compare/{sha}...{head}")
-    if cmp.get("status") in ("ahead", "identical"):
-        return int(cmp.get("ahead_by", 0))
-    return None
+    if cmp.get("status") not in ("ahead", "identical"):
+        return None
+    count = int(cmp.get("ahead_by", 0))
+    files = cmp.get("files")
+    if files is None or len(files) >= COMPARE_FILES_CAP:
+        return count, None
+    names = {f["filename"] for f in files}
+    names |= {f["previous_filename"] for f in files if "previous_filename" in f}
+    return count, sorted(names)
 
 
 def _skip_unreadable(target: str, e: Exception) -> None:
@@ -769,7 +804,8 @@ def fetch_pins(gh: GitHub, out: Path) -> None:
     """How far each SHA `pin:` in the fetched files is behind its repo's head.
 
     One reading per pinned repository: its default-branch head, and for each
-    pinned SHA the number of commits head has that the SHA lacks. Only a SHA
+    pinned SHA the number of commits head has that the SHA lacks and the files
+    those commits changed. Only a SHA
     that is an ancestor of head (compare status `ahead` or `identical`) gets
     a number; any other stays unread and is left to the majority rules. A
     repository the token cannot read is named on stderr and skipped, so one
@@ -804,15 +840,21 @@ def fetch_pins(gh: GitHub, out: Path) -> None:
         }
         for target in sorted(heads):
             behind: dict[str, int] = {}
+            changed: dict[str, list[str]] = {}
             try:
                 for sha, fut in cmp_futs[target]:
-                    count = fut.result()
-                    if count is not None:
-                        behind[sha] = count
+                    reading = fut.result()
+                    if reading is None:
+                        continue
+                    behind[sha], files = reading
+                    if files is not None:
+                        changed[sha] = files
             except (urllib.error.URLError, KeyError, TypeError, ValueError) as e:
                 _skip_unreadable(target, e)
                 continue
             pins[target] = {"head": heads[target], "behind_by": behind}
+            if changed:
+                pins[target]["changed"] = changed
     if pins:
         (out / PINS_FILE).write_text(
             json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8"
