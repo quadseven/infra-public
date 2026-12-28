@@ -76,15 +76,29 @@ test("extraction finds the step script", () => {
   assert.match(script, /classify\(/);
 });
 
-test("closed as not planned is allowed and touches nothing", async () => {
-  const c = await run(issue("- [ ] open", { state_reason: "not_planned" }));
-  assert.equal(c.update.length + c.createComment.length, 0);
+// A ticket is never closed while one of its boxes is unticked: no reason, label
+// or heading makes an exception.
+test("an open box reopens the ticket, whatever the reason of the close", async () => {
+  for (const state_reason of ["completed", "not_planned", "duplicate", "reopened", null, undefined]) {
+    const c = await run(issue("- [x] a\n- [ ] still open", { state_reason }));
+    assert.deepEqual(c.update.map((u) => u.state), ["open"], String(state_reason));
+    assert.match(c.createComment[0].body, /still open/);
+  }
 });
 
-test("force-close and wontfix labels are allowed and touch nothing", async () => {
+test("an open box reopens the ticket, whatever its labels", async () => {
   for (const name of ["force-close", "wontfix", "Force-Close"]) {
     const c = await run(issue("- [ ] open", { labels: [{ name }] }));
-    assert.equal(c.update.length + c.createComment.length, 0, name);
+    assert.deepEqual(c.update.map((u) => u.state), ["open"], name);
+  }
+});
+
+test("with no open box, another reason or a label closes in silence", async () => {
+  for (const body of ["Prose only.", "- [x] a", null]) {
+    for (const extra of [{ state_reason: "not_planned" }, { state_reason: "duplicate" }, { labels: [{ name: "wontfix" }] }]) {
+      const c = await run(issue(body, extra));
+      assert.equal(c.update.length + c.createComment.length + c.addLabels.length, 0, JSON.stringify([body, extra]));
+    }
   }
 });
 
@@ -155,7 +169,7 @@ test("a second reopen edits the first note instead of posting another", async ()
   const first = await run(issue(MANUAL));
   assert.equal(first.createComment.length, 1);
   assert.match(first.createComment[0].body, /^<!-- close-completeness:reopened -->/);
-  assert.match(first.createComment[0].body, /Out of scope/);
+  assert.doesNotMatch(first.createComment[0].body, /force-close|goes under/);
 
   const second = await run(issue(MANUAL), {
     existingComments: [{ id: 41, body: "unrelated" }, { id: 42, user: BOT, body: first.createComment[0].body }],
@@ -180,11 +194,12 @@ test("a comment quoting the reopen note is never edited", async () => {
   assert.equal(c.createComment.length, 1);
 });
 
-test("the manual-only box moved under Out of scope lets the close stand", async () => {
+test("the manual-only box moved under Out of scope still reopens", async () => {
   const body = MANUAL.replace("- [ ] The Rex app adds rex-crush.\n", "") +
     "\n## Out of scope\n\n- [ ] The Rex app adds rex-crush (a manual app action no agent can take).\n";
   const c = await run(issue(body));
-  assert.equal(c.update.length + c.createComment.length + c.updateComment.length, 0);
+  assert.equal(c.update.length, 1);
+  assert.match(c.createComment[0].body, /The Rex app adds rex-crush/);
 });
 
 test("an ordinary unchecked item still reopens, even with an older no-criteria note", async () => {
