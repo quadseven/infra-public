@@ -37,8 +37,11 @@ from pathlib import Path
 from unittest import mock
 
 from check_private_leaks import (
+    DenyRule,
+    HOUSEHOLD,
     PERSONAL_ALLOW_MARKER,
     build_patterns,
+    compile_rules,
     deny_rules,
     deny_rule,
     load_ssm_deny_list,
@@ -1342,6 +1345,155 @@ class PersonalDataCli(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("b.txt:2", out.stderr)
         self.assertNotIn("kim.synthetic", out.stdout + out.stderr)
+
+
+class _CountingPattern:
+    """Regex proxy that counts .search invocations for deterministic scaling tests."""
+
+    def __init__(self, pattern):
+        self._pattern = pattern
+        self.calls = 0
+
+    def search(self, text: str):
+        self.calls += 1
+        return self._pattern.search(text)
+
+
+def _as_plain_rules(rules):
+    """Strip DenyRule metadata to force the unindexed plain-tuple path."""
+    return [(name, rx, why) for name, rx, why in rules]
+
+
+class DenyPrefilter(unittest.TestCase):
+    """Token prefilter index: exact equivalence with unindexed scan and O(1) clean-line scaling."""
+
+    def test_deny_rule_preserves_three_tuple_contract(self):
+        rules = deny_rules(["alpha_term", "pat.synthetic@corp.invalid"])
+        self.assertEqual(len(rules), 2)
+        for rule, expected_term in zip(
+            rules, ("alpha_term", "pat.synthetic@corp.invalid"), strict=True
+        ):
+            self.assertIsInstance(rule, tuple)
+            self.assertIsInstance(rule, DenyRule)
+            self.assertEqual(len(rule), 3)
+            name, rx, why = rule
+            self.assertEqual((rule[0], rule[1], rule[2]), (name, rx, why))
+            self.assertEqual(rule, (name, rx, why))
+            self.assertEqual(rule.term, expected_term)
+        combined = sorted(RULES + rules, key=lambda rule: rule[0] != HOUSEHOLD)
+        self.assertIsInstance(combined[0], DenyRule)
+        self.assertEqual(combined[0][0], HOUSEHOLD)
+
+    def test_compile_rules_is_idempotent_and_indexes_rarest_longest_token(self):
+        rules = deny_rules(["shared alpha", "shared beta_long", "shared gamma", "ab cdefg"])
+        compiled = compile_rules(rules)
+        self.assertIs(compile_rules(compiled), compiled)
+        self.assertEqual(len(compiled.steps), 1)
+        batch = compiled.steps[0]
+        self.assertNotIn("shared", batch.by_token)
+        self.assertEqual(set(batch.by_token), {"alpha", "beta_long", "gamma", "cdefg"})
+        self.assertEqual(batch.fallback, ())
+
+    def test_multi_token_and_punctuation_edge_terms_match_unindexed(self):
+        terms = [
+            "ada lovelace",
+            "/home/ada",  # leak-guard-allow: fixture
+            ".example.net",
+            "prefix.",
+            "742 Evergreen Terrace",  # personal-data-allow
+            "pat.synthetic@corp.invalid",
+        ]
+        rules = deny_rules(terms)
+        plain = _as_plain_rules(rules)
+        lines = "\n".join([
+            "met Ada Lovelace today",
+            "lovelace alone is fine",
+            "x=/home/ada/src",  # leak-guard-allow: fixture
+            "x=/home/adam/src",  # leak-guard-allow: fixture
+            "h1.example.net",
+            "h1.example.network",
+            "prefix.value",
+            "notprefix.value",
+            "ship to 742 evergreen terrace",  # personal-data-allow
+            "owner = pat.synthetic@corp.invalid",
+            "completely clean line",
+        ])
+        self.assertEqual(scan(lines, rules, label="t"), scan(lines, plain, label="t"))
+        self.assertEqual(len(scan(lines, rules, label="t")), 6)
+
+    def test_pure_punctuation_and_non_ascii_terms_use_fallback(self):
+        rules = deny_rules(["---", "@@", "caf\u00e9", "na\u00efve"])
+        compiled = compile_rules(rules)
+        self.assertFalse(compiled.has_indexed)
+        plain = _as_plain_rules(rules)
+        lines = "\n".join([
+            "header --- footer",
+            "mark @@ here",
+            "at the Caf\u00e9",
+            "very NA\u00cfVE approach",
+            "completely clean line",
+        ])
+        self.assertEqual(scan(lines, compiled, label="t"), scan(lines, plain, label="t"))
+        self.assertEqual(len(scan(lines, compiled, label="t")), 4)
+
+    def test_non_ascii_payload_falls_back_for_unicode_case_folding(self):
+        # U+212A (Kelvin sign) folds to ASCII 'k' under Python re.I.
+        rules = deny_rules(["k"])
+        plain = _as_plain_rules(rules)
+        payload = "temp 300 \u212a"
+        self.assertEqual(scan(payload, rules, label="t"), scan(payload, plain, label="t"))
+        self.assertEqual(len(scan(payload, rules, label="t")), 1)
+
+    def test_plain_tuples_and_rule_ordering_match_unindexed(self):
+        deny = deny_rules([
+            "pat.synthetic@corp.invalid",
+            "alpha_term",
+            "beta_term",
+            "---",
+        ])
+        ordered = sorted(RULES + deny, key=lambda rule: rule[0] != HOUSEHOLD)
+        interleaved = [
+            ("custom-a", deny_rule("alpha_term"), "custom rule a"),
+            deny[1],
+            ("custom-b", deny_rule("beta_term"), "custom rule b"),
+            deny[2],
+            deny[0],
+        ]
+        sample = "\n".join([
+            "pat.synthetic@corp.invalid at 10.1.2.3 with alpha_term and beta_term ---",  # leak-guard-allow: fixture
+            "alpha_term and beta_term on one line",
+            "pat.synthetic@corp.invalid  # personal-data-allow",
+            "10.1.2.3 alpha_term  # leak-guard-allow: fixture",
+        ])
+        for rule_set in (ordered, interleaved):
+            with self.subTest(count=len(rule_set)):
+                self.assertEqual(
+                    scan(sample, rule_set, label="t"),
+                    scan(sample, _as_plain_rules(rule_set), label="t"),
+                )
+
+    def test_scaling_clean_lines_skip_indexed_regex_searches(self):
+        terms = [f"synthetic_term_{i:04d}" for i in range(200)]
+        proxies = [_CountingPattern(deny_rule(t)) for t in terms]
+        rules = [
+            DenyRule("deny-list", proxy, "an explicitly denied term", term)
+            for term, proxy in zip(terms, proxies, strict=True)
+        ]
+        compiled = compile_rules(rules)
+
+        clean_text = "\n".join(f"ordinary clean line number {i} with tokens" for i in range(50))
+        self.assertEqual(scan(clean_text, compiled, label="t"), [])
+        self.assertEqual(sum(p.calls for p in proxies), 0)
+
+        hit_out = scan("line mentioning synthetic_term_0123 here", compiled, label="t")
+        self.assertEqual(len(hit_out), 1)
+        self.assertEqual(sum(p.calls for p in proxies), 1)
+        self.assertEqual(proxies[123].calls, 1)
+
+        for p in proxies:
+            p.calls = 0
+        self.assertEqual(scan("clean non-ascii caf\u00e9 line", compiled, label="t"), [])
+        self.assertEqual(sum(p.calls for p in proxies), 200)
 
 
 if __name__ == "__main__":
