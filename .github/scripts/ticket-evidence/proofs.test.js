@@ -108,7 +108,7 @@ function scripts(yaml, key = "script") {
 }
 
 async function runStep(job, { issues = {}, comments = {}, env = {}, payload = {}, eventName = "schedule" }) {
-  const calls = { update: [], create: [], createComment: [], removeLabel: [], output: {} };
+  const calls = { update: [], create: [], createComment: [], updateComment: [], removeLabel: [], output: {} };
   const github = {
     rest: {
       issues: {
@@ -118,6 +118,7 @@ async function runStep(job, { issues = {}, comments = {}, env = {}, payload = {}
         update: async (a) => calls.update.push(a),
         create: async (a) => { calls.create.push(a); return { data: { number: 90, html_url: "https://github.com/o/r/issues/90" } }; },
         createComment: async (a) => calls.createComment.push(a),
+        updateComment: async (a) => calls.updateComment.push(a),
         removeLabel: async (a) => calls.removeLabel.push(a),
       },
     },
@@ -179,6 +180,22 @@ test("a proof recorded by a merged Refs pull request closes the ticket once it i
   });
   assert.equal(c.update.length, 2);
   assert.equal(c.update[1].state, "closed");
+});
+
+test("settle writes a passing proof into the living comment, and a failing one still posts its own", async () => {
+  const body = "## Acceptance criteria\n\n- [ ] Live box\n- [ ] Second box\n";
+  const pending = [{ text: "Live box", proof: "`dig +short example.com`" }, { text: "Second box", proof: "`dig +short example.org`" }];
+  const results = [
+    { issue: 7, text: "Live box", command: "dig +short example.com", exit: 0, output: "192.0.2.1\n" },
+    { issue: 7, text: "Second box", command: "dig +short example.org", exit: 9, output: "no answer" },
+  ];
+  const c = await runStep(SETTLE, { issues: { 7: ticket(body) }, comments: { 7: [{ id: 41, ...record(pending) }] }, env: { RESULTS: JSON.stringify(results) } });
+  assert.deepEqual(c.updateComment.map((u) => u.comment_id), [41]);
+  assert.match(c.updateComment[0].body, /exited 0 after deploy: 192\.0\.2\.1/);
+  assert.deepEqual(E.readPending([{ user: { login: BOT, type: "Bot" }, body: c.updateComment[0].body }], BOT).proofs, pending);
+  assert.equal(c.createComment.length, 1);
+  assert.match(c.createComment[0].body, /exited 9/);
+  assert.equal(c.removeLabel.length, 0, "the second proof is still due");
 });
 
 test("settle comments a failing proof once and leaves the ticket open", async () => {

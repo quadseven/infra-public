@@ -315,7 +315,8 @@ function clip(text) {
 }
 
 /**
- * The one comment the workflow posts on a ticket.
+ * What one run says on a ticket; livingComment puts it into the ticket's one
+ * evidence comment.
  *
  * @param {{source: string, result: ReturnType<typeof applyEvidence>, decision: {close: boolean, why: string}, kind?: string, state?: string}} a
  *   source: one line naming where the evidence came from, with links; state:
@@ -418,6 +419,51 @@ function readPending(comments, login) {
     }
   }
   return { kind, proofs: [...byBox.values()] };
+}
+
+// GitHub refuses a comment above 65536 characters. Older parts go first.
+const COMMENT_MAX = 60000;
+const PART_BREAK = "\n\n---\n\n";
+
+/**
+ * Whether a run has something to tell the ticket: a box ticked, refused or
+ * waiting for a proof, or the ticket closed. A run that did none of these
+ * leaves no comment, because every new comment is a mail to the watchers.
+ */
+function hasNews(result, decision) {
+  return Boolean(result.ticked.length || result.refused.length || result.pending.length || decision.close);
+}
+
+/**
+ * Where an evidence comment goes: into the newest one the workflow identity
+ * wrote on this ticket, with the new part on top, or into a new comment. An
+ * edit sends no mail. The proofs the old comment recorded stay in the one
+ * record behind the marker, where readPending looks. Only the newest comment
+ * is taken, so a later record still replaces an earlier one.
+ *
+ * @param {Array<{id?: number, user?: {login?: string, type?: string}, body?: string}>} comments oldest first
+ * @param {string} login the workflow identity
+ * @param {string} text an evidenceComment
+ * @returns {{id: number|null, body: string}} id null: post a new comment
+ */
+function livingComment(comments, login, text) {
+  const own = (comments || []).filter((c) => c && c.user && c.user.login === login && c.user.type === "Bot"
+    && String(c.body || "").startsWith(`${MARKER}\n`));
+  const last = own[own.length - 1];
+  if (!last) return { id: null, body: text };
+  const me = (body) => ({ user: { login, type: "Bot" }, body });
+  const parts = (body) => body.replace(PENDING_RE, "").replace(MARKER, "").trim();
+  const { kind, proofs } = readPending([me(last.body), me(text)], login);
+  const block = pendingBlock(proofs, kind);
+  const head = `${block ? `${MARKER}\n${block}` : MARKER}\n\n`;
+  const kept = [parts(text)];
+  let size = head.length + kept[0].length;
+  for (const part of parts(last.body).split(PART_BREAK)) {
+    size += PART_BREAK.length + part.length;
+    if (size > COMMENT_MAX) break;
+    kept.push(part);
+  }
+  return { id: last.id, body: head + kept.join(PART_BREAK) };
 }
 
 /**
@@ -737,4 +783,6 @@ module.exports = {
   mayApply,
   closeDecision,
   evidenceComment,
+  hasNews,
+  livingComment,
 };
