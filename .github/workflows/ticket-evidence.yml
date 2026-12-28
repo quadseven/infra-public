@@ -25,7 +25,9 @@ name: _reusable · ticket evidence
 # collect, prove and settle jobs run each recorded command once with a
 # workflow token at read scopes, handed to gh proofs only, and no repository secret: exit 0 ticks the box with the end of the
 # output quoted and closes the ticket when it was the last box; a failure
-# comments the output once and leaves the ticket open. Commands are read only
+# comments the output once and leaves the ticket open. A command must be able to
+# fail: a plain read or list ends with 0 whatever it finds, so it is refused
+# unless its --jq filter calls `error` when the box is not true. Commands are read only
 # from the workflow identity's comments, never from the editable ticket body.
 #
 # The prove job brings its own tools: Node from the script action, and a pinned

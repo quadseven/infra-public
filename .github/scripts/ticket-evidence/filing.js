@@ -45,7 +45,7 @@ function filingNote(boxes) {
   return (
     `${NOTE_MARKER}\nThese boxes do not say how they will be proven:\n\n${list}\n\n` +
     "Under each, add an `Evidence:` line naming the test that proves it, or a `Proof:` line with the " +
-    "read-only command (in backticks) that shows it after deploy. A step only a person can take goes " +
+    "read-only command (in backticks) that shows it after deploy and fails while it is not true. A step only a person can take goes " +
     "under `## Out of scope` with its reason, as a plain line and not as a box. This note updates itself when the body is edited."
   );
 }
