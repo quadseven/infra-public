@@ -1,21 +1,19 @@
 name: _reusable · issue-close completeness guard
 
-# Reopens an issue closed as COMPLETED while it still has unchecked
-# acceptance/test checkboxes — so issues can't be marked done with open items.
-# An issue with NO checkbox criteria at all is not a pass either:
+# Reopens an issue closed while one of its checkboxes is unchecked, whatever
+# the reason of the close: "not planned" and "duplicate" are no exceptions, and
+# neither is a label or a heading such as Out of scope.
+# An issue closed as COMPLETED with NO checkbox criteria is not a pass either:
 # the guard examined nothing, so it labels the issue closed-unverified (a
 # label, not a comment: comments email the owner) and does not reopen (an issue without checkboxes is legitimate
 # to have). Three states: open items -> reopen, all checked -> stands,
 # no criteria -> closed-unverified label. A reopen posts one marker note; a
 # later reopen of the same issue edits it instead of adding another.
-# Escape hatches: close as "not planned" (state_reason=not_planned), or add a
-# `force-close`/`wontfix` label. Exempt sections (Out of scope / Blocked by /
-# Reverse-if-wrong / Candidate / Further notes) are NOT counted.
+# With another reason, or a `force-close`/`wontfix` label, it gets no label.
 #
 # The checklist parser lives in .github/scripts/close-completeness/parse.js
 # (infra-public#52/#53) — a pure, unit-tested `findUncheckedItems(body)`
-# module. This step is a thin adapter: escape-hatch checks, require() the
-# module, then the GitHub I/O (reopen + comment). See parse.test.js for the
+# module. This step is a thin adapter: require() the module, then the GitHub I/O (reopen + comment). See parse.test.js for the
 # documented bug classes (2026-07-12, 2026-07-13 Qodo review, #47) this
 # guard has already regressed on in production, plus #58 (a known,
 # not-yet-fixed bug: consecutive unchecked bullets with no blank line
@@ -69,20 +67,18 @@ jobs:
             );
 
             const issue = context.payload.issue;
-            if (issue.state_reason && issue.state_reason !== "completed") {
-              core.info(`closed as ${issue.state_reason} — allowed`);
-              return;
-            }
-            const labels = (issue.labels || []).map(l => (l.name || "").toLowerCase());
-            if (labels.includes("force-close") || labels.includes("wontfix")) {
-              core.info("force-close/wontfix label present — allowed");
-              return;
-            }
-
             const { state, unchecked: uncheckedItems } = classify(issue.body || "");
 
             if (state === "all-checked") {
               core.info("every acceptance/test item is checked — close stands");
+              return;
+            }
+
+            const labels = (issue.labels || []).map(l => (l.name || "").toLowerCase());
+            const declined = (issue.state_reason && issue.state_reason !== "completed")
+              || labels.includes("force-close") || labels.includes("wontfix");
+            if (state === "no-criteria" && declined) {
+              core.info("closed without a claim that it was done, and no box is open — close stands");
               return;
             }
 

@@ -113,8 +113,16 @@ const ALL = [
 
 test("the last box ticked by a closing keyword, an evidence comment or a proof run closes the ticket", () => {
   const r = E.applyEvidence(TICKET, ALL);
+  const all = r.body.replace("- [ ] Exempt box", "- [x] Exempt box");
   for (const kind of ["closes", "proven"]) {
-    assert.deepEqual(E.closeDecision({ kind, body: r.body }), { close: true, why: "every box is ticked with evidence" }, kind);
+    assert.deepEqual(E.closeDecision({ kind, body: all }), { close: true, why: "every box is ticked with evidence" }, kind);
+  }
+});
+
+test("an open box under Out of scope keeps the ticket open too", () => {
+  const r = E.applyEvidence(TICKET, ALL);
+  for (const kind of ["closes", "proven"]) {
+    assert.deepEqual(E.closeDecision({ kind, body: r.body }), { close: false, why: "1 box(es) are still open" }, kind);
   }
 });
 
@@ -138,7 +146,7 @@ test("a Part of link never closes, even with every box ticked", () => {
 
 test("an open box keeps the ticket open", () => {
   const r = E.applyEvidence(TICKET, ALL.slice(0, 1));
-  assert.deepEqual(E.closeDecision({ kind: "closes", body: r.body }), { close: false, why: "1 box(es) are still open" });
+  assert.deepEqual(E.closeDecision({ kind: "closes", body: r.body }), { close: false, why: "2 box(es) are still open" });
 });
 
 test("open sub-issues block the close", () => {
@@ -169,7 +177,7 @@ test("the evidence comment carries the marker, the source and every outcome", ()
   assert.match(text, /- \[x\] The parser keeps a box split\n {2}Evidence: test_split passed/);
   assert.match(text, /Proof: `gh run list`/);
   assert.match(text, /Nope: no ticket box has this exact text/);
-  assert.match(text, /Left open: 1 box\(es\) are still open\./);
+  assert.match(text, /Left open: 2 box\(es\) are still open\./);
   assert.doesNotMatch(text, /—/);
 });
 
