@@ -246,9 +246,10 @@ const REOPEN_MARKER = "<!-- close-completeness:reopened -->";
  *
  * @param {string[]} items the unchecked items
  * @param {number} [count] how many times the guard has reopened this issue
+ * @param {string} [why] why it does not count as folded into another ticket
  * @returns {string}
  */
-function reopenNote(items, count = 1) {
+function reopenNote(items, count = 1, why = "") {
   const list = (items || []).map((i) => `- [ ] ${i}`).join("\n");
   const times = count > 1 ? ` (reopen ${count})` : "";
   return (
@@ -257,6 +258,8 @@ function reopenNote(items, count = 1) {
     "A ticket is never closed while one of its boxes is unticked, whatever the reason, label or heading. " +
     "Tick a box only with its proof beside it; do not take it out, strike it or reword it. " +
     "A ticket that looks dead, or a box nobody can prove from here, stays open with one comment that says why, for the maintainer to decide. " +
+    "The one exception is a ticket closed as not planned with the comment \"Folded into URL\", when that open ticket holds each open box word for word, with this ticket's number behind it. " +
+    (why ? `Here ${why}. ` : "") +
     "A later reopen edits this comment rather than adding another."
   );
 }
