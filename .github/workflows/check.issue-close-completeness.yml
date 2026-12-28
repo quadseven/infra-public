@@ -2,9 +2,11 @@ name: _reusable · issue-close completeness guard
 
 # Reopens an issue closed while one of its checkboxes is unchecked, whatever
 # the reason of the close: "not planned" and "duplicate" are no exceptions, and
-# neither is a label or a heading such as Out of scope. One close stands: that by
-# the repository owner's own hand, because the owner alone decides which ticket is
-# dead. A merge or an app is not that, and a close that cannot be read is reopened.
+# neither is a label or a heading such as Out of scope. Two closes stand. One is
+# that by the repository owner's own hand, because the owner alone decides which
+# ticket is dead. A merge or an app is not that, and a close that cannot be read is
+# reopened. The other is a ticket folded into one other open ticket that holds each
+# of its open boxes word for word (folded.js): then no box is lost.
 # An issue closed as COMPLETED with NO checkbox criteria is not a pass either:
 # the guard examined nothing, so it labels the issue closed-unverified (a
 # label, not a comment: comments email the owner) and does not reopen (an issue without checkboxes is legitimate
@@ -63,10 +65,10 @@ jobs:
         with:
           script: |
             const path = require("path");
-            const { classify, reopenNote, findReopenNote, reopenCount } = require(
-              path.join(process.env.GITHUB_WORKSPACE, "_close-completeness-guard-src",
-                ".github", "scripts", "close-completeness", "parse.js")
-            );
+            const scripts = path.join(process.env.GITHUB_WORKSPACE, "_close-completeness-guard-src",
+              ".github", "scripts", "close-completeness");
+            const { classify, reopenNote, findReopenNote, reopenCount } = require(path.join(scripts, "parse.js"));
+            const { notFolded } = require(path.join(scripts, "folded.js"));
 
             const issue = context.payload.issue;
             const { state, unchecked: uncheckedItems } = classify(issue.body || "");
@@ -126,6 +128,31 @@ jobs:
               }
             }
 
+            // Folded into another open ticket that holds every open box: the close stands.
+            const listComments = () => github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: issue.number, per_page: 100,
+            });
+            let comments = null;
+            let why = "its comments could not be read";
+            try {
+              comments = await listComments();
+              const said = comments.filter((c) => sender && c.user && c.user.login === sender.login).at(-1);
+              why = await notFolded({
+                owner: context.repo.owner, repo: context.repo.repo, number: issue.number,
+                body: issue.body, counted: uncheckedItems.length,
+                comment: said ? said.body : "", reason: issue.state_reason,
+                read: async (owner, repo, number) =>
+                  (await github.rest.issues.get({ owner, repo, issue_number: number })).data,
+              });
+            } catch (error) {
+              core.warning(`cannot read whether #${issue.number} was folded: ${error.message}`);
+            }
+            if (why === null) {
+              core.info(`folded into another open ticket that holds all ${uncheckedItems.length} open item(s): close stands`);
+              return;
+            }
+
             await github.rest.issues.update({
               owner: context.repo.owner, repo: context.repo.repo,
               issue_number: issue.number, state: "open",
@@ -134,12 +161,8 @@ jobs:
             // One reopen note per issue: a repeat reopen edits the guard's
             // earlier note in place, so a close loop does not stack comments.
             // Only a note the guard wrote, with the marker first, counts.
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: issue.number, per_page: 100,
-            });
-            const prior = findReopenNote(comments);
-            const body = reopenNote(uncheckedItems, reopenCount(prior) + 1);
+            const prior = findReopenNote(comments || await listComments());
+            const body = reopenNote(uncheckedItems, reopenCount(prior) + 1, why);
             if (prior) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner, repo: context.repo.repo,
