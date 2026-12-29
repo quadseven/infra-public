@@ -41,11 +41,17 @@ Rules, in the order they decide an entry:
    judgment calls. It is still reported when it falls behind the majority,
    so the marker cannot hide a stale pin, and its value still counts toward
    the majority. A repo whose only differences are kept judgment calls gets
-   no issue, so its open issue closes on the next run.
+   no issue, so its open issue counts as back in line on the next run.
 
 Read-only across the listed repos. Issues go to one tracker (`--issue-repo`),
 titled `Fleet drift: <repo>`, so a run updates its own issue instead of
-filing a new one, and closes it once the repo is back in line.
+filing a new one. An update keeps every box the issue holds, with its tick and
+its proof, and adds a box only for a new difference. Once the repo is back in
+line the run closes the issue, but only when every box is ticked with an
+indented `Evidence:` line under it. Otherwise the issue stays open and one
+comment, edited by later runs, names the boxes that wait. This program holds
+that rule itself, because a close made with a workflow's own token starts no
+other workflow, so the close completeness guard never sees it.
 
 Python stdlib only.
 
@@ -111,6 +117,13 @@ KEEP_RE = re.compile(r"#\s*fleet-drift:\s*keep\b\s*(.*)$")
 STEP_KEY_RE = re.compile(
     r"""^\s*(repository|ref|path):\s*['"]?([^'"\s#]+)['"]?\s*(?:#.*)?$"""
 )
+BOX_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s*(.*)$")
+PROOF_RE = re.compile(r"^\s+Evidence:\s*\S")
+OWN_BOX_RE = re.compile(r"^`(.+):\d+` `([^`]+)`: ")
+LATEST = "  Latest run: "
+DEFECTS_HEADING = "## Behind the majority"
+JUDGMENTS_HEADING = "## Judgment calls"
+COMMENT_MARKER = "<!-- fleet-drift:state -->"
 PINS_FILE = "_pins.json"
 # The compare API lists at most this many changed files and does not say so.
 COMPARE_FILES_CAP = 300
@@ -572,7 +585,7 @@ def render_issue(repo: str, items: list[Entry]) -> str:
         "",
     ]
     if defects:
-        out += ["## Behind the majority", ""]
+        out += [DEFECTS_HEADING, ""]
         out += [
             f"- [ ] `{e.occ.path}:{e.occ.line}` `{e.occ.key}`: {e.change}"
             for e in defects
@@ -580,7 +593,7 @@ def render_issue(repo: str, items: list[Entry]) -> str:
         out.append("")
     if judgments:
         out += [
-            "## Judgment calls",
+            JUDGMENTS_HEADING,
             "",
             "No clear majority or no order between the values, so these are "
             "for a person to decide, not defects. To keep a value, end its line "
@@ -593,10 +606,85 @@ def render_issue(repo: str, items: list[Entry]) -> str:
         ]
         out.append("")
     out.append(
-        "This issue is rewritten by every run and closed by the first run that "
-        "finds no difference."
+        "Every run rewrites this issue and keeps its boxes. A run that finds no "
+        "difference closes it when every box is ticked with an indented evidence "
+        "line under it, and otherwise says in one comment which boxes wait."
     )
     return "\n".join(out) + "\n"
+
+
+@dataclass
+class Box:
+    """One checkbox of an issue: its line, and the indented lines under it."""
+
+    lines: list[str]
+    ticked: bool
+    text: str
+
+    @property
+    def proven(self) -> bool:
+        return self.ticked and any(PROOF_RE.match(x) for x in self.lines[1:])
+
+    @property
+    def setting(self) -> tuple[str, str] | None:
+        """(file, setting) of a box this program wrote. The line number is left
+        out: it moves with every edit of the file."""
+        m = OWN_BOX_RE.match(self.text)
+        return (m.group(1), m.group(2)) if m else None
+
+
+def split_boxes(body: str) -> tuple[list[Box], list[str]]:
+    """The boxes of an issue body, and every line that belongs to none."""
+    boxes: list[Box] = []
+    rest: list[str] = []
+    indent = -1  # of the box the current line may belong to; -1: none
+    for line in body.splitlines():
+        m = BOX_RE.match(line)
+        if m:
+            indent = len(m.group(1))
+            boxes.append(Box([line], m.group(2) != " ", m.group(3)))
+        elif line.strip() and 0 <= indent < len(line) - len(line.lstrip()):
+            boxes[-1].lines.append(line)
+        else:
+            indent = -1
+            rest.append(line)
+    return boxes, rest
+
+
+def keep_boxes(old_body: str, new_body: str) -> str:
+    """`new_body` with every box of `old_body` kept, ticks and proofs included.
+
+    An open box whose setting still differs keeps its words and gets the new
+    reading in a `Latest run:` line under it. Only a difference that no open
+    box covers adds a box.
+    """
+    old, _ = split_boxes(old_body)
+    if not old:
+        return new_body
+    new, rest = split_boxes(new_body)
+    waiting = [b for b in old if not b.ticked and b.setting is not None]
+    # One file can hold a setting twice: the box with the same words goes first.
+    waiting.sort(key=lambda b: all(b.text != n.text for n in new))
+    for box in waiting:
+        same = [n for n in new if n.setting == box.setting]
+        now = next((n for n in same if n.text == box.text), same[0] if same else None)
+        box.lines = [x for x in box.lines if not x.startswith(LATEST)]
+        if now is None:
+            box.lines.append(
+                f"{LATEST}this setting no longer differs, so this box waits for "
+                "its proof and its tick."
+            )
+            continue
+        new.remove(now)
+        if now.text != box.text:
+            box.lines.append(LATEST + now.text)
+    kept = [line for box in old + new for line in box.lines]
+    if DEFECTS_HEADING in rest:
+        at = rest.index(DEFECTS_HEADING) + 2
+        return "\n".join(rest[:at] + kept + rest[at:]) + "\n"
+    # No setting is behind now: the old boxes go before what follows the intro.
+    at = rest.index(JUDGMENTS_HEADING) if JUDGMENTS_HEADING in rest else len(rest) - 1
+    return "\n".join(rest[:at] + [DEFECTS_HEADING, "", *kept, ""] + rest[at:]) + "\n"
 
 
 def build_plan(root: Path) -> tuple[dict, str]:
@@ -861,9 +949,9 @@ def fetch_pins(gh: GitHub, out: Path) -> None:
         )
 
 
-def _open_drift_issues(gh: GitHub, issue_repo: str) -> dict[str, int]:
-    """Title -> number of every open `Fleet drift:` issue (not PR) in the tracker."""
-    existing: dict[str, int] = {}
+def _open_drift_issues(gh: GitHub, issue_repo: str) -> dict[str, tuple[int, str]]:
+    """Title -> (number, body) of every open `Fleet drift:` issue (not PR) in the tracker."""
+    existing: dict[str, tuple[int, str]] = {}
     page = 1
     while True:
         batch = (
@@ -875,7 +963,7 @@ def _open_drift_issues(gh: GitHub, issue_repo: str) -> dict[str, int]:
         )
         for it in batch:
             if "pull_request" not in it and it["title"].startswith(TITLE_PREFIX):
-                existing[it["title"]] = it["number"]
+                existing[it["title"]] = (it["number"], it.get("body") or "")
         if len(batch) < 100:
             return existing
         page += 1
@@ -898,50 +986,87 @@ def _ensure_label(gh: GitHub, issue_repo: str) -> None:
             raise
 
 
+def _own_comment(gh: GitHub, issue: str) -> dict | None:
+    """The one comment of this program on an issue, or None."""
+    page = 1
+    while True:
+        batch = gh.call("GET", f"{issue}/comments?per_page=100&page={page}") or []
+        for c in batch:
+            if (c.get("body") or "").startswith(COMMENT_MARKER):
+                return c
+        if len(batch) < 100:
+            return None
+        page += 1
+
+
+def _clean_writes(
+    gh: GitHub, base: str, num: int, title: str, body: str
+) -> tuple[str, list[tuple]]:
+    """The writes for the open issue of a repo that is back in line."""
+    waiting = [b for b in split_boxes(body)[0] if not b.proven]
+    found = "The fleet drift report finds no difference for this repo any more."
+    closes = False
+    if waiting:
+        what = (
+            f"leave #{num} open, {len(waiting)} box(es) without a proven tick: {title}"
+        )
+        said = (
+            f"{found} This issue stays open, because these boxes are not yet ticked "
+            "with an indented evidence line under them. Prove and tick each one; the "
+            "next run then closes the issue.\n\n"
+            + "\n".join(f"- {b.text}" for b in waiting)
+        )
+    elif not body.strip():
+        what = f"leave #{num} open, its text is empty: {title}"
+        said = f"{found} This issue stays open, because its text is empty."
+    else:
+        closes = True
+        what = f"close #{num} {title}"
+        said = f"{found} No box waits for its proof. Closing."
+    said = f"{COMMENT_MARKER}\n{said}"
+    calls: list[tuple] = []
+    own = _own_comment(gh, f"{base}/{num}")
+    if own is None:
+        calls.append(("POST", f"{base}/{num}/comments", {"body": said}))
+    elif own["body"] != said:
+        calls.append(("PATCH", f"{base}/comments/{own['id']}", {"body": said}))
+    if closes:
+        close = {"state": "closed", "state_reason": "completed"}
+        calls.append(("PATCH", f"{base}/{num}", close))
+    return what, calls
+
+
 def _planned_writes(
-    plan: dict, issue_repo: str, existing: dict[str, int]
+    gh: GitHub, plan: dict, issue_repo: str, existing: dict[str, tuple[int, str]]
 ) -> list[tuple[str, list[tuple]]]:
     """(description, [(method, path, body), ...]) for every issue change, in order."""
     base = f"/repos/{issue_repo}/issues"
     out: list[tuple[str, list[tuple]]] = []
     for issue in plan["issues"]:
-        num = existing.get(issue["title"])
-        if num:
+        if issue["title"] in existing:
+            num, old = existing[issue["title"]]
+            body = {"body": keep_boxes(old, issue["body"])}
             out.append(
-                (
-                    f"update #{num} {issue['title']}",
-                    [("PATCH", f"{base}/{num}", {"body": issue["body"]})],
-                )
+                (f"update #{num} {issue['title']}", [("PATCH", f"{base}/{num}", body)])
             )
         else:
             body = {"title": issue["title"], "body": issue["body"], "labels": [LABEL]}
             out.append((f"create {issue['title']}", [("POST", base, body)]))
     for repo in plan["clean"]:
         title = TITLE_PREFIX + repo
-        num = existing.get(title)
-        if num:
-            note = {
-                "body": "The fleet drift report finds no difference for this repo "
-                "any more. Closing."
-            }
-            close = {"state": "closed", "state_reason": "completed"}
-            out.append(
-                (
-                    f"close #{num} {title}",
-                    [
-                        ("POST", f"{base}/{num}/comments", note),
-                        ("PATCH", f"{base}/{num}", close),
-                    ],
-                )
-            )
+        if title in existing:
+            num, old = existing[title]
+            out.append(_clean_writes(gh, base, num, title, old))
     return out
 
 
 def file_issues(
     gh: GitHub, plan: dict, issue_repo: str, dry_run: bool, log=print
 ) -> list[str]:
-    """Create, rewrite or close one `Fleet drift: <repo>` issue per listed repo."""
-    writes = _planned_writes(plan, issue_repo, _open_drift_issues(gh, issue_repo))
+    """Create or rewrite one `Fleet drift: <repo>` issue per listed repo, and
+    close it when the repo is back in line and every box is proven."""
+    existing = _open_drift_issues(gh, issue_repo)
+    writes = _planned_writes(gh, plan, issue_repo, existing)
     if plan["issues"] and not dry_run:
         _ensure_label(gh, issue_repo)
     for what, calls in writes:

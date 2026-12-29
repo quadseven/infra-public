@@ -34,7 +34,9 @@ import fleet_drift  # noqa: E402
 from fleet_drift import (  # noqa: E402
     _compare_pin,
     PINS_FILE,
+    Entry,
     GitHub,
+    Occurrence,
     analyse,
     build_plan,
     compare,
@@ -44,6 +46,7 @@ from fleet_drift import (  # noqa: E402
     file_issues,
     main,
     read_pins,
+    render_issue,
     repo_files,
     runner_compare,
     scan,
@@ -318,7 +321,11 @@ class Filing(unittest.TestCase):
     }
     OPEN = [
         {"number": 7, "title": "Fleet drift: o/a"},
-        {"number": 9, "title": "Fleet drift: o/c"},
+        {
+            "number": 9,
+            "title": "Fleet drift: o/c",
+            "body": "- [x] `ci.yml:3` `k`: `1` -> `2`\n  Evidence: main has `2`\n",
+        },
         {"number": 11, "title": "Fleet drift: o/z", "pull_request": {}},
     ]
 
@@ -369,6 +376,129 @@ class Filing(unittest.TestCase):
                 "close #9 Fleet drift: o/c",
             ],
         )
+
+
+class OwnTicket(unittest.TestCase):
+    """The program closes its ticket only when every box is ticked with proof,
+    and a rewrite loses no box, no tick and no proof."""
+
+    BOX = "`.github/workflows/ci.yml:3` `python-version`: `3.12` -> `3.13`"
+
+    def run_on(self, body, *, issue_body=None, comments=None):
+        plan = {"repos": ["o/a", "o/b"], "issues": [], "clean": ["o/a"]}
+        if issue_body is not None:
+            issue = {"repo": "o/a", "title": "Fleet drift: o/a", "body": issue_body}
+            plan.update(issues=[issue], clean=[])
+        fake = FakeAPI(
+            {
+                ("GET", "/repos/t/r/issues"): [
+                    {"number": 7, "title": "Fleet drift: o/a", "body": body}
+                ],
+                ("GET", "/repos/t/r/issues/7/comments"): comments or [],
+            }
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            file_issues(GitHub("tok", fake), plan, "t/r", dry_run=False)
+        return [
+            (m, p, b)
+            for m, p, b, _ in fake.calls
+            if m != "GET" and not p.endswith("/labels")
+        ]
+
+    def closes(self, body):
+        return any((b or {}).get("state") == "closed" for *_, b in self.run_on(body))
+
+    def test_closes_only_when_every_box_is_ticked_with_proof(self):
+        proven = f"- [x] {self.BOX}\n  Evidence: main has `3.13`\n"
+        self.assertTrue(self.closes(proven))
+        self.assertTrue(self.closes(proven.replace("\n", "\r\n")))
+        self.assertTrue(self.closes("## Judgment calls\n\n- `ci.yml:3` `k`: `1`\n"))
+        for body in (
+            f"- [ ] {self.BOX}\n",
+            f"- [x] {self.BOX}\n",
+            f"- [x] {self.BOX}\n  Evidence:\n",
+            f"- [x] {self.BOX}\n\nEvidence: stands beside no box\n",
+            f"{proven}- [ ] {self.BOX}\n",
+            f"{proven}* [ ] a box in another list style\n",
+            f"{proven}1. [ ] a numbered box\n",
+            "",
+            None,
+        ):
+            with self.subTest(body=body):
+                self.assertFalse(self.closes(body))
+
+    def test_an_open_box_is_named_in_one_comment_that_is_edited(self):
+        first = self.run_on(f"- [ ] {self.BOX}\n")
+        self.assertEqual(
+            [(m, p) for m, p, _ in first], [("POST", "/repos/t/r/issues/7/comments")]
+        )
+        said = first[0][2]["body"]
+        self.assertIn(self.BOX, said)
+        self.assertNotIn("[ ]", said)
+        comments = [{"id": 5, "body": "a person's words"}, {"id": 6, "body": said}]
+        self.assertEqual(self.run_on(f"- [ ] {self.BOX}\n", comments=comments), [])
+        done = f"- [x] {self.BOX}\n  Evidence: main has `3.13`\n"
+        self.assertEqual(
+            [(m, p) for m, p, _ in self.run_on(done, comments=comments)],
+            [
+                ("PATCH", "/repos/t/r/issues/comments/6"),
+                ("PATCH", "/repos/t/r/issues/7"),
+            ],
+        )
+
+    def rewritten(self, old, new):
+        ((method, path, body),) = self.run_on(old, issue_body=new)
+        self.assertEqual((method, path), ("PATCH", "/repos/t/r/issues/7"))
+        return body["body"]
+
+    def test_a_rewrite_keeps_every_box_tick_and_proof(self):
+        done = "- [x] `a.yml:1` `k`: `1` -> `2`\n  Evidence: main has `2`"
+        gone = "- [ ] `a.yml:9` `m`: `1` -> `2`"
+        by_hand = "- [ ] a box a person wrote"
+        entry = Entry(
+            "defect", Occurrence("o/a", "z", "1", "z.yml", 4, ""), "2", "`1` -> `2`"
+        )
+        out = self.rewritten(
+            "\n".join([done, gone, by_hand]), render_issue("o/a", [entry])
+        )
+        for kept in (done, gone, by_hand, "- [ ] `z.yml:4` `z`: `1` -> `2`"):
+            self.assertIn(kept, out)
+        self.assertIn(gone + "\n  Latest run: this setting no longer differs", out)
+        self.assertEqual(out.count("## Behind the majority"), 1)
+        self.assertEqual(self.rewritten(out, render_issue("o/a", [entry])), out)
+
+    def test_a_setting_still_behind_keeps_its_box_and_says_the_new_reading(self):
+        old = f"- [ ] {self.BOX}"
+        new = "- [ ] `.github/workflows/ci.yml:8` `python-version`: `3.12` -> `3.14`"
+        out = self.rewritten(old, f"## Behind the majority\n\n{new}\n\nend\n")
+        self.assertIn(
+            f"{old}\n  Latest run: `.github/workflows/ci.yml:8` `python-version`: "
+            "`3.12` -> `3.14`",
+            out,
+        )
+        self.assertEqual(out.count("- [ ]"), 1)
+
+    def test_of_two_like_boxes_the_mended_one_is_the_one_that_waits(self):
+        mended, behind = (f"- [ ] `ci.yml:{n}` `k`: `1` -> `2`" for n in (3, 9))
+        out = self.rewritten(
+            f"{mended}\n{behind}", f"## Behind the majority\n\n{behind}\n\nend\n"
+        )
+        self.assertIn(f"{mended}\n  Latest run: this setting no longer differs", out)
+        self.assertIn(f"{behind}\n\nend", out)
+
+    def test_a_setting_that_drifts_again_gets_a_new_box(self):
+        old = f"- [x] {self.BOX}\n  Evidence: main has `3.13`"
+        new = "- [ ] `.github/workflows/ci.yml:3` `python-version`: `3.13` -> `3.14`"
+        out = self.rewritten(old, f"## Behind the majority\n\n{new}\n\nend\n")
+        self.assertIn(old, out)
+        self.assertIn(new, out)
+
+    def test_old_boxes_stay_when_only_judgment_calls_are_left(self):
+        entry = Entry(
+            "judgment", Occurrence("o/a", "z", "1", "z.yml", 4, ""), "", "two values"
+        )
+        out = self.rewritten(f"- [ ] {self.BOX}", render_issue("o/a", [entry]))
+        self.assertLess(out.index(self.BOX), out.index("## Judgment calls"))
 
 
 class Client(unittest.TestCase):
