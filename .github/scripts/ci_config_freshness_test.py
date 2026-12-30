@@ -49,14 +49,19 @@ GIT_ENV = {
 class Repo:
     """A scratch repository with helpers to commit files on branches."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, init: bool = True) -> None:
         self.root = root
-        root.mkdir(parents=True, exist_ok=True)
-        self.git("init", "-q", "-b", "main")
-        self.commit(
-            "initial",
-            {"README.md": "hello\n", ".github/workflows/ci.yml": "name: ci\n"},
-        )
+        if init:
+            root.mkdir(parents=True, exist_ok=True)
+            self.git("init", "-q", "-b", "main")
+            self.commit(
+                "initial",
+                {"README.md": "hello\n", ".github/workflows/ci.yml": "name: ci\n"},
+            )
+
+    @classmethod
+    def from_existing(cls, root: Path) -> Repo:
+        return cls(root, init=False)
 
     def git(self, *args: str) -> str:
         done = subprocess.run(
@@ -92,14 +97,26 @@ def run_main(*argv: str) -> tuple[int, str, str]:
 
 
 class Fixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="ci-freshness-tpl-")
+        template = Repo(Path(cls._template_tmp.name) / "repo")
+        template.branch("pr")
+        template.commit("feature work", {"src/app.py": "print(1)\n"})
+        template.switch("main")
+        cls._template_repo = template.root
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_tmp.cleanup()
+
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory(prefix="ci-freshness-")
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
-        self.repo = Repo(self.tmp / "repo")
-        self.repo.branch("pr")
-        self.repo.commit("feature work", {"src/app.py": "print(1)\n"})
-        self.repo.switch("main")
+        repo_root = self.tmp / "repo"
+        shutil.copytree(self._template_repo, repo_root)
+        self.repo = Repo.from_existing(repo_root)
 
     def verdict(self, *extra: str) -> tuple[int, str, str]:
         return run_main(
@@ -300,6 +317,8 @@ class GithubOutput(Fixture):
         self.assertIn("### CI config is stale", text)
         self.assertIn(f"`{sha[:12]}`", text)
 
+
+class EscapeAnnotation(unittest.TestCase):
     def test_escape_annotation(self):
         self.assertEqual(ccf.escape_annotation("a%b\r\nc"), "a%25b%0D%0Ac")
 
@@ -334,17 +353,29 @@ def step_script(prefix: str) -> str:
 class Workflow(unittest.TestCase):
     """The reusable as written: the checkout it does and the step it runs."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="ci-freshness-wf-tpl-")
+        upstream = Repo(Path(cls._template_tmp.name) / "upstream")
+        upstream.branch("pr")
+        cls._template_head = upstream.commit("feature", {"src/a.py": "a\n"})
+        upstream.switch("main")
+        cls._template_upstream = upstream.root
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_tmp.cleanup()
+
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory(prefix="ci-freshness-wf-")
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
         # The layout the workflow builds: the caller at _repo with an origin
         # remote (as actions/checkout leaves it), the script at _tool.
-        upstream = Repo(self.tmp / "upstream")
-        upstream.branch("pr")
-        self.head = upstream.commit("feature", {"src/a.py": "a\n"})
-        upstream.switch("main")
-        self.upstream = upstream
+        upstream_root = self.tmp / "upstream"
+        shutil.copytree(self._template_upstream, upstream_root)
+        self.upstream = Repo.from_existing(upstream_root)
+        self.head = self._template_head
         tool = self.tmp / "ws" / "_tool" / ".github" / "scripts"
         tool.mkdir(parents=True)
         shutil.copy(HERE / "ci_config_freshness.py", tool / "ci_config_freshness.py")

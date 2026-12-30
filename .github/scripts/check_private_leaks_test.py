@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ from check_private_leaks import (
     deny_rules,
     deny_rule,
     load_ssm_deny_list,
+    main as leaks_main,
     parse_deny_list,
     repo_ref_pattern,
     repo_url_pattern,
@@ -723,15 +725,20 @@ class CliAgainstRealGit(unittest.TestCase):
 
     @classmethod
     def _git(cls, *args: str) -> str:
-        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
-               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
-        return subprocess.run(["git", "-C", str(cls.repo), *args], check=True,
-                              capture_output=True, text=True, env=env).stdout
+        env = {**os.environ, **GIT_ENV}
+        return subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(cls.repo), *args],
+                              check=True, capture_output=True, text=True, env=env).stdout
 
     def _cli(self, *args: str, repo_env: str = "") -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, str(SCRIPT), *args],
-                              cwd=self.repo, capture_output=True, text=True,
-                              env=_scan_env(repo_env))
+        return _run_in_process(list(args), cwd=self.repo, env=_scan_env(repo_env))
+
+    def test_cli_subprocess_smoke(self):
+        out = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--diff", f"{self.base}...{self.head}"],
+            cwd=self.repo, capture_output=True, text=True, env=_scan_env(""),
+        )
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("notes.md:1  [rfc1918-ip]", out.stderr)
 
     def test_seeded_leak_exits_1(self):
         out = self._cli("--diff", f"{self.base}...{self.head}")
@@ -813,6 +820,47 @@ class CliAgainstRealGit(unittest.TestCase):
 
 
 
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def _run_in_process(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    stdin_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    out, err = io.StringIO(), io.StringIO()
+    old_cwd = os.getcwd()
+    old_env = os.environ.copy()
+    old_stdin = sys.stdin
+    try:
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(env)
+        if stdin_text is not None:
+            sys.stdin = io.StringIO(stdin_text)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = leaks_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                rc = 0 if code is None else (code if isinstance(code, int) else 1)
+    finally:
+        sys.stdin = old_stdin
+        os.environ.clear()
+        os.environ.update(old_env)
+        os.chdir(old_cwd)
+    return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+
+
 def _scan_env(repo: str) -> dict[str, str]:
     """The test's environment with GITHUB_REPOSITORY set to `repo`, or unset
     when it is empty, so the runner's own value never decides a case."""
@@ -827,19 +875,32 @@ class TreeMode(unittest.TestCase):
     contract as the diff and text modes, plus: every hit is redacted, and a
     sweep that listed nothing fails closed."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls._template_tmp = tempfile.TemporaryDirectory()
+        cls._template_repo = Path(cls._template_tmp.name) / "repo"
+        cls._template_repo.mkdir()
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-C", str(cls._template_repo), "init", "-q", "-b", "main"],
+            check=True, capture_output=True, text=True, env={**os.environ, **GIT_ENV},
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_tmp.cleanup()
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tmp.name)
-        self._git("init", "-q", "-b", "main")
+        self.repo = Path(self._tmp.name) / "repo"
+        shutil.copytree(self._template_repo, self.repo)
 
     def tearDown(self):
         self._tmp.cleanup()
 
     def _git(self, *args: str) -> str:
-        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
-               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
-        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
-                              capture_output=True, text=True, env=env).stdout
+        env = {**os.environ, **GIT_ENV}
+        return subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(self.repo), *args],
+                              check=True, capture_output=True, text=True, env=env).stdout
 
     def _commit(self, files: dict[str, bytes]) -> None:
         for name, data in files.items():
@@ -850,9 +911,7 @@ class TreeMode(unittest.TestCase):
         self._git("commit", "-q", "-m", "c")
 
     def _cli(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, str(SCRIPT), "--tree", *args],
-                              cwd=cwd or self.repo, capture_output=True, text=True,
-                              env=_scan_env(""))
+        return _run_in_process(["--tree", *args], cwd=cwd or self.repo, env=_scan_env(""))
 
     def test_clean_tree_exits_0_and_says_what_it_scanned(self):
         self._commit({"a.md": b"nothing here\n", "b/c.py": b"x = 1\n"})
@@ -1049,20 +1108,22 @@ class PersonalDataCli(unittest.TestCase):
     """--personal-data, the mode a private repo runs: only personal rules, so
     a private repo's own hosts and names stay legal there."""
 
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.repo = Path(self.tmp.name) / "r"
-        self.repo.mkdir()
-        self.git("init", "-q")
-        self.git("config", "user.email", "t@example.com")
-        self.git("config", "user.name", "t")
-        (self.repo / "a.txt").write_text("x\n")
-        self.git("add", ".")
-        self.git("commit", "-qm", "base")
-        bindir = Path(self.tmp.name) / "bin"
-        bindir.mkdir()
-        fake = bindir / "aws"
+    @classmethod
+    def setUpClass(cls):
+        cls._template_tmp = tempfile.TemporaryDirectory()
+        cls._template_repo = Path(cls._template_tmp.name) / "r"
+        cls._template_repo.mkdir()
+        git_env = {**os.environ, **GIT_ENV}
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "init", "-q"],
+                       cwd=cls._template_repo, env=git_env, check=True)
+        (cls._template_repo / "a.txt").write_text("x\n")
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "add", "."],
+                       cwd=cls._template_repo, env=git_env, check=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+                       cwd=cls._template_repo, env=git_env, check=True)
+        cls._template_bin = Path(cls._template_tmp.name) / "bin"
+        cls._template_bin.mkdir()
+        fake = cls._template_bin / "aws"
         fake.write_text(
             "#!/bin/sh\n"
             "printf 'Fakeproduct\\npat.synthetic@corp.invalid\\n"
@@ -1070,20 +1131,34 @@ class PersonalDataCli(unittest.TestCase):
             "lee.synthetic" "@gmail.com\\n'\n"
         )
         fake.chmod(0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_tmp.cleanup()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "r"
+        shutil.copytree(self._template_repo, self.repo)
+        bindir = Path(self.tmp.name) / "bin"
+        shutil.copytree(self._template_bin, bindir)
         self.env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
         self.env.pop("GITHUB_REPOSITORY", None)
 
     def git(self, *args):
-        subprocess.run(["git", *args], cwd=self.repo, check=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", *args],
+            cwd=self.repo, env={**os.environ, **GIT_ENV}, check=True,
+        )
+
+    def _invoke(self, *args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        return _run_in_process(list(args), cwd=self.repo, env=self.env, stdin_text=stdin_text)
 
     def run_cli(self, text, *extra):
         (self.repo / "a.txt").write_text(text)
         self.git("add", ".")
-        return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--staged", "--personal-data",
-             "--deny-list-ssm", "/x/y", *extra],
-            cwd=self.repo, env=self.env, capture_output=True, text=True,
-        )
+        return self._invoke("--staged", "--personal-data", "--deny-list-ssm", "/x/y", *extra)
 
     def test_private_repo_names_stay_legal(self):
         out = self.run_cli("Fakeproduct on srv-host-01 at 10.0.0.1 infra#12\n")  # leak-guard-allow
@@ -1115,11 +1190,7 @@ class PersonalDataCli(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
 
     def pre_push(self, stdin):
-        return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--pre-push", "--personal-data",
-             "--deny-list-ssm", "/x/y"],
-            cwd=self.repo, env=self.env, capture_output=True, text=True, input=stdin,
-        )
+        return self._invoke("--pre-push", "--personal-data", "--deny-list-ssm", "/x/y", stdin_text=stdin)
 
     def commit_text(self, text):
         base = self.head()
@@ -1130,8 +1201,8 @@ class PersonalDataCli(unittest.TestCase):
 
     def head(self):
         return subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True,
-            capture_output=True, text=True,
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, env={**os.environ, **GIT_ENV},
+            check=True, capture_output=True, text=True,
         ).stdout.strip()
 
     def test_pre_push_refuses_what_the_range_adds(self):
@@ -1162,19 +1233,13 @@ class PersonalDataCli(unittest.TestCase):
     def test_diff_file_reads_a_saved_diff_as_a_diff(self):
         path = Path(self.tmp.name) / "pr.diff"
         path.write_text("--- a/t\n+++ b/t\n-pat.synthetic@corp.invalid\n+clean\n")
-        args = [sys.executable, "-B", str(SCRIPT), "--personal-data",
-                "--deny-list-ssm", "/x/y", "--diff-file", str(path)]
-        run = lambda: subprocess.run(args, env=self.env, capture_output=True, text=True)
+        run = lambda: self._invoke("--personal-data", "--deny-list-ssm", "/x/y", "--diff-file", str(path))
         self.assertEqual(run().returncode, 0)
         path.write_text("--- a/t\n+++ b/t\n+pat.synthetic@corp.invalid\n")
         self.assertEqual(run().returncode, 1)
 
     def commits(self, rng):
-        return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--diff", rng, "--personal-data",
-             "--deny-list-ssm", "/x/y"],
-            cwd=self.repo, env=self.env, capture_output=True, text=True,
-        )
+        return self._invoke("--diff", rng, "--personal-data", "--deny-list-ssm", "/x/y")
 
     def test_diff_refuses_a_value_added_then_removed(self):
         base, _ = self.commit_text("pat.synthetic@corp.invalid\n")
@@ -1246,11 +1311,9 @@ class PersonalDataCli(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
 
     def test_require_changes_is_honoured_on_pre_push(self):
-        out = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--pre-push", "--personal-data",
-             "--deny-list-ssm", "/x/y", "--require-changes"],
-            cwd=self.repo, env=self.env, capture_output=True, text=True,
-            input=f"(delete) {'0' * 40} refs/heads/gone {'a' * 40}\n",
+        out = self._invoke(
+            "--pre-push", "--personal-data", "--deny-list-ssm", "/x/y", "--require-changes",
+            stdin_text=f"(delete) {'0' * 40} refs/heads/gone {'a' * 40}\n",
         )
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
 
@@ -1264,11 +1327,7 @@ class PersonalDataCli(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         (self.repo / "y.dat").write_text("pat.synthetic@corp.invalid\n")
         self.git("add", ".")
-        staged = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--staged", "--personal-data",
-             "--deny-list-ssm", "/x/y"],
-            cwd=self.repo, env=self.env, capture_output=True, text=True,
-        )
+        staged = self._invoke("--staged", "--personal-data", "--deny-list-ssm", "/x/y")
         self.assertEqual(staged.returncode, 1, staged.stdout + staged.stderr)
 
     def test_a_textconv_filter_does_not_hide_a_value(self):
@@ -1284,7 +1343,10 @@ class PersonalDataCli(unittest.TestCase):
         """A pushed branch `b`, and a main on origin that has since gained a
         commit whose message holds a deny-listed value. Returns b's pushed tip."""
         remote = Path(self.tmp.name) / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "init", "-q", "--bare", str(remote)],
+            env={**os.environ, **GIT_ENV}, check=True,
+        )
         self.git("remote", "add", "origin", str(remote))
         self.git("branch", "-M", "main")
         self.git("push", "-q", "origin", "main")
@@ -1322,7 +1384,10 @@ class PersonalDataCli(unittest.TestCase):
     def test_pre_push_scans_a_commit_only_another_remote_holds(self):
         pushed = self.branch_behind_a_flagged_main()
         other = Path(self.tmp.name) / "other.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "init", "-q", "--bare", str(other)],
+            env={**os.environ, **GIT_ENV}, check=True,
+        )
         self.git("remote", "add", "other", str(other))
         self.git("commit", "-q", "--allow-empty", "-m", "note pat.synthetic@corp.invalid")
         self.git("push", "-q", "other", "b")
@@ -1332,8 +1397,8 @@ class PersonalDataCli(unittest.TestCase):
     def test_pre_push_of_a_new_branch_at_origin_main_is_clean(self):
         self.branch_behind_a_flagged_main()
         main = subprocess.run(
-            ["git", "rev-parse", "origin/main"], cwd=self.repo, check=True,
-            capture_output=True, text=True,
+            ["git", "rev-parse", "origin/main"], cwd=self.repo, env={**os.environ, **GIT_ENV},
+            check=True, capture_output=True, text=True,
         ).stdout.strip()
         out = self.pre_push(f"refs/heads/c {main} refs/heads/c {'0' * 40}\n")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1343,11 +1408,7 @@ class PersonalDataCli(unittest.TestCase):
         (self.repo / "b.txt").write_text("ok\nkim.synthetic" + "@gmail.com\n")
         self.git("add", ".")
         self.git("commit", "-qm", "two")
-        out = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--tree", "--personal-data",
-             "--deny-list-ssm", "/x/y"],
-            cwd=self.repo, env=self.env, capture_output=True, text=True,
-        )
+        out = self._invoke("--tree", "--personal-data", "--deny-list-ssm", "/x/y")
         self.assertEqual(out.returncode, 1)
         self.assertIn("b.txt:2", out.stderr)
         self.assertNotIn("kim.synthetic", out.stdout + out.stderr)

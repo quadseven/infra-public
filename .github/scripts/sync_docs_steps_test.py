@@ -28,6 +28,7 @@ Run: python3 .github/scripts/sync_docs_steps_test.py
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -51,10 +52,21 @@ OPEN = "Open sync PR"
 SELF_CALLER = HERE.parent / "workflows" / "self-sync.public-repo-docs.yml"
 
 
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
 def git(cwd: Path, *args: str) -> None:
     subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        ["git", "-c", "commit.gpgsign=false", *args],
         cwd=cwd,
+        env={**os.environ, **GIT_ENV},
         check=True,
         capture_output=True,
         text=True,

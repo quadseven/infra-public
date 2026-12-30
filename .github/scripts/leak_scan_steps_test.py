@@ -298,12 +298,11 @@ class SquashMergedPrDiff(unittest.TestCase):
     reachable only through the retained `refs/pull/<n>/head`; the clone that
     actions/checkout makes (every branch and tag) does not hold it."""
 
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="leak-scan-squash-"))
-        self.addCleanup(shutil.rmtree, self.tmp)
-
-    def build(self, feature_line: str, keep_pull_ref: bool = True) -> tuple[str, str]:
-        work = self.tmp / "work"
+    @classmethod
+    def _make_template(cls, name: str, feature_line: str) -> tuple[Path, str, str]:
+        root = Path(cls._template_tmp.name) / name
+        root.mkdir()
+        work = root / "work"
         work.mkdir()
         git(work, "init", "-q", "-b", "main")
         (work / "a.txt").write_text("base\n")
@@ -317,20 +316,48 @@ class SquashMergedPrDiff(unittest.TestCase):
         git(work, "checkout", "-q", "main")
         git(work, "merge", "-q", "--squash", "feature")
         git(work, "commit", "-q", "-m", "squash")
-        origin = self.tmp / "origin.git"
-        git(self.tmp, "clone", "-q", "--bare", str(work), str(origin))
-        if keep_pull_ref:
-            git(origin, "update-ref", "refs/pull/7/head", head)
+        origin = root / "origin.git"
+        git(root, "clone", "-q", "--bare", str(work), str(origin))
+        git(origin, "update-ref", "refs/pull/7/head", head)
         git(origin, "branch", "-D", "feature")
         git(origin, "reflog", "expire", "--expire=now", "--all")
         git(origin, "gc", "-q", "--prune=now")
         # What checkout with fetch-depth 0 leaves: every branch and tag.
-        git(self.tmp, "clone", "-q", "--no-local", str(origin), "_repo")
+        git(root, "clone", "-q", "--no-local", str(origin), "_repo")
         missing = subprocess.run(
             ["git", "cat-file", "-e", head + "^{commit}"],
-            cwd=self.tmp / "_repo", capture_output=True, check=False,
+            cwd=root / "_repo", capture_output=True, check=False,
         )
-        self.assertNotEqual(missing.returncode, 0, "the clone must not already hold the old head")
+        if missing.returncode == 0:
+            raise AssertionError("the clone must not already hold the old head")
+        return root, base, head
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="leak-scan-squash-tpl-")
+        cls._templates = {
+            "an ordinary line": cls._make_template("clean", "an ordinary line"),
+            "see " + "srv" + "-box-01": cls._make_template("denied", "see " + "srv" + "-box-01"),
+        }
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_tmp.cleanup()
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="leak-scan-squash-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def build(self, feature_line: str, keep_pull_ref: bool = True) -> tuple[str, str]:
+        tpl_root, base, head = self._templates[feature_line]
+        origin = self.tmp / "origin.git"
+        repo = self.tmp / "_repo"
+        shutil.copytree(tpl_root / "origin.git", origin)
+        shutil.copytree(tpl_root / "_repo", repo)
+        git(repo, "remote", "set-url", "origin", str(origin))
+        if not keep_pull_ref:
+            git(origin, "update-ref", "-d", "refs/pull/7/head")
+            git(origin, "gc", "-q", "--prune=now")
         return base, head
 
     def run_script(self, prefix: str, **env: str) -> subprocess.CompletedProcess[str]:

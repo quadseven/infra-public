@@ -382,9 +382,48 @@ class RunCommands(unittest.TestCase):
 
     def test_hanging_command_is_killed_and_reported(self):
         entries = [ContractEntry(1, "test", "sleep 30", "a.yml", "Step")]
-        errors = run_commands(entries, REPO_ROOT, timeout=1)
+        errors = run_commands(entries, REPO_ROOT, timeout=0.1)
         self.assertEqual(len(errors), 1)
-        self.assertIn("did not finish within 1s", errors[0])
+        self.assertIn("did not finish within 0.1s", errors[0])
+
+    def test_parallel_run_preserves_contract_error_order(self):
+        # The first command finishes after the second, yet errors must come back
+        # in contract order whether run concurrently or serially with jobs=1.
+        entries = [
+            ContractEntry(
+                1,
+                "test",
+                'python3 -c "import time; time.sleep(0.12); print(\'first\'); raise SystemExit(1)"',
+                "a.yml",
+                "SlowFail",
+            ),
+            ContractEntry(
+                2,
+                "test",
+                'python3 -c "print(\'second\'); raise SystemExit(2)"',
+                "a.yml",
+                "FastFail",
+            ),
+            ContractEntry(
+                3,
+                "test",
+                'python3 -c "raise SystemExit(0)"',
+                "a.yml",
+                "Pass",
+            ),
+        ]
+        parallel_errors = run_commands(entries, REPO_ROOT, jobs=3)
+        self.assertEqual(len(parallel_errors), 2)
+        self.assertIn("a.yml:1", parallel_errors[0])
+        self.assertIn("first", parallel_errors[0])
+        self.assertIn("a.yml:2", parallel_errors[1])
+        self.assertIn("second", parallel_errors[1])
+        self.assertEqual(run_commands(entries, REPO_ROOT, jobs=1), parallel_errors)
+
+    def test_invalid_jobs_is_rejected(self):
+        entries = [ContractEntry(1, "test", 'python3 -c "raise SystemExit(0)"', "a.yml", "Step")]
+        with self.assertRaises(ValueError):
+            run_commands(entries, REPO_ROOT, jobs=0)
 
 
 class RepoContract(unittest.TestCase):
