@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import size_ratchet
 from deploy_k8s_steps_test import run, step_script
 
 HERE = Path(__file__).resolve().parent
@@ -19,52 +23,94 @@ WORKFLOW = HERE.parent / "workflows" / "_reusable.size-ratchet.yml"
 RECORDS = ".size-ratchet-records.json"
 POLICY = ".size-ratchet.json"
 
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        env={**os.environ, **GIT_ENV},
+        check=True,
+        timeout=30,
+    )
+    return result.stdout.strip()
+
+
+def _write_json(repo: Path, path: str, value: object) -> None:
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(value) + "\n", encoding="utf-8")
+
+
+def _write_lines(repo: Path, path: str, count: int, final_lf: bool = True) -> None:
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"x\n" * max(0, count - 1) + (b"x\n" if final_lf else b"x"))
+
 
 class Ratchet(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_tmp = tempfile.TemporaryDirectory()
+        cls._template_repo = Path(cls._template_tmp.name) / "_repo"
+        cls._template_repo.mkdir()
+        _git(cls._template_repo, "init", "-q", "-b", "main")
+        _git(cls._template_repo, "config", "core.autocrlf", "false")
+        _write_json(cls._template_repo, POLICY, {"default": 3, "overrides": {"tests/": 5}})
+        _write_json(cls._template_repo, RECORDS, {"large.py": 8})
+        _write_lines(cls._template_repo, "large.py", 8)
+        _write_lines(cls._template_repo, "small.py", 3)
+        _git(cls._template_repo, "add", "--all")
+        _git(cls._template_repo, "commit", "-qm", "fixture")
+        cls._template_base = _git(cls._template_repo, "rev-parse", "HEAD")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_tmp.cleanup()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.repo = self.root / "_repo"
-        self.repo.mkdir()
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "core.autocrlf", "false")
-        self.git("config", "user.name", "test")
-        self.git("config", "user.email", "test@example.com")
-        self.write(POLICY, {"default": 3, "overrides": {"tests/": 5}})
-        self.write(RECORDS, {"large.py": 8})
-        self.lines("large.py", 8)
-        self.lines("small.py", 3)
-        self.base = self.save()
+        shutil.copytree(self._template_repo, self.repo)
+        self.base = self._template_base
 
     def git(self, *args):
-        result = subprocess.run(
-            ["git", "-C", str(self.repo), *args], capture_output=True, text=True,
-            check=True, timeout=30,
-        )
-        return result.stdout.strip()
+        return _git(self.repo, *args)
 
     def write(self, path, value):
-        target = self.repo / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(value) + "\n", encoding="utf-8")
+        _write_json(self.repo, path, value)
 
     def lines(self, path, count, final_lf=True):
-        target = self.repo / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"x\n" * max(0, count - 1) + (b"x\n" if final_lf else b"x"))
+        _write_lines(self.repo, path, count, final_lf=final_lf)
 
     def save(self):
         self.git("add", "--all")
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
 
-    def check(self, mode="check", base=None, **kwargs):
-        args = [sys.executable, str(TOOL), mode, "--repo", str(self.repo),
-                "--base", base or self.base]
+    def check(self, mode="check", base=None, repo=None, **kwargs):
+        argv = [mode, "--repo", str(repo or self.repo), "--base", base or self.base]
         for name, value in kwargs.items():
-            args += [f"--{name}", value]
-        return subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+            argv += [f"--{name}", value]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = size_ratchet.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                rc = 0 if code is None else (code if isinstance(code, int) else 1)
+        return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
 
     def assert_code(self, result, code):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
@@ -188,7 +234,8 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(self.git("log", "-1", "--format=%an"), "github-actions[bot]")
         self.assertEqual(json.loads(self.git("show", f"HEAD:{RECORDS}")), {"large.py": 6})
         observed = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "refs/heads/main"],
-                                  capture_output=True, text=True, check=True, timeout=30)
+                                  capture_output=True, text=True, env={**os.environ, **GIT_ENV},
+                                  check=True, timeout=30)
         self.assertEqual(observed.stdout.strip(), self.git("rev-parse", "HEAD"))
         env.update(BASE=head, HEAD=self.git("rev-parse", "HEAD"))
         # A bot record commit is refused as an input event, never raises records.
@@ -212,7 +259,8 @@ class Ratchet(unittest.TestCase):
                     "RECORDS": RECORDS, "BRANCH": "main", "GH_TOKEN": "fixture-only"}, str(self.repo))
         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
         observed = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "refs/heads/main"],
-                                  capture_output=True, text=True, check=True, timeout=30)
+                                  capture_output=True, text=True, env={**os.environ, **GIT_ENV},
+                                  check=True, timeout=30)
         self.assertEqual(observed.stdout.strip(), newer)
 
     def test_writer_without_record_file_makes_no_commit(self):
@@ -228,6 +276,48 @@ class Ratchet(unittest.TestCase):
         self.assert_code(done, 0)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
         self.assertFalse((self.repo / RECORDS).exists())
+
+    def test_cli_subprocess_smoke(self):
+        result = subprocess.run(
+            [sys.executable, str(TOOL), "check", "--repo", str(self.repo), "--base", self.base],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assert_code(result, 0)
+        self.assertIn("size-ratchet: check accepted", result.stdout)
+
+    def test_lower_succeeds_under_symlinked_parent_directory(self):
+        # Simulates macOS TMPDIR paths where a host parent (e.g. /var) is a symlink.
+        real_parent = self.root / "real_parent"
+        real_parent.mkdir()
+        link_parent = self.root / "link_parent"
+        link_parent.symlink_to(real_parent)
+        repo_copy = real_parent / "_repo"
+        shutil.copytree(self.repo, repo_copy)
+        _write_lines(repo_copy, "large.py", 6)
+        _git(repo_copy, "add", "--all")
+        _git(repo_copy, "commit", "-qm", "shrink")
+        result = self.check("lower", repo=link_parent / "_repo")
+        self.assert_code(result, 0)
+        self.assertEqual(json.loads((repo_copy / RECORDS).read_text()), {"large.py": 6})
+
+    def test_lower_rejects_in_repo_symlink_for_records(self):
+        self.lines("large.py", 3)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.repo / "escape").symlink_to(outside)
+        inside = self.repo / "real_dir"
+        inside.mkdir()
+        (inside / "keep.txt").write_text("x\n", encoding="utf-8")
+        (self.repo / "in_repo_link").symlink_to(inside)
+        self.base = self.save()
+        for records in ("escape/records.json", "in_repo_link/records.json"):
+            with self.subTest(records=records):
+                result = self.check("lower", records=records)
+                self.assert_code(result, 2)
+                self.assertIn("must not traverse a symlink", result.stderr)
 
 
 class Workflow(unittest.TestCase):

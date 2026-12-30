@@ -33,6 +33,8 @@ exit 1 = violations, printed as ::error:: for CI annotation.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import os
 import re
 import shlex
 import subprocess
@@ -317,17 +319,31 @@ def _entry_errors(entry: ContractEntry, root: Path) -> list[str]:
 def run_commands(
     entries: list[ContractEntry],
     root: Path = REPO_ROOT,
-    timeout: int = DEFAULT_COMMAND_TIMEOUT,
+    timeout: float = DEFAULT_COMMAND_TIMEOUT,
+    jobs: int | None = None,
 ) -> list[str]:
-    """Run each command in contract order, from `root`. The list of errors
-    is what a lane needs: which command went red, and what it printed."""
+    """Run each command from `root`, preserving contract error order. The list
+    of errors is what a lane needs: which command went red, and what it printed."""
+    workers = (os.cpu_count() or 1) if jobs is None else jobs
+    if workers < 1:
+        raise ValueError(f"jobs must be >= 1, got {workers}")
+    if not entries:
+        return []
+    workers = min(workers, len(entries))
     errors: list[str] = []
-    for entry in entries:
-        errors.extend(_run_one(entry, root, timeout))
+    if workers == 1:
+        for entry in entries:
+            errors.extend(_run_one(entry, root, timeout))
+        return errors
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        for entry_errors in executor.map(
+            lambda entry: _run_one(entry, root, timeout), entries
+        ):
+            errors.extend(entry_errors)
     return errors
 
 
-def _run_one(entry: ContractEntry, root: Path, timeout: int) -> list[str]:
+def _run_one(entry: ContractEntry, root: Path, timeout: float) -> list[str]:
     where = f"{entry.workflow}:{entry.lineno}"
     # The parser refuses a shell script, but run_commands is callable on its
     # own, so the refusal is repeated here rather than assumed.
@@ -374,6 +390,13 @@ def _output_tail(done: subprocess.CompletedProcess[str]) -> str:
     return " | ".join(lines[-OUTPUT_TAIL_LINES:])[:OUTPUT_TAIL_CHARS]
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate .loom/validation.conf.")
     parser.add_argument(
@@ -393,9 +416,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--timeout",
-        type=int,
+        type=float,
         default=DEFAULT_COMMAND_TIMEOUT,
         help="per-command timeout, seconds",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=_positive_int,
+        default=None,
+        help="max commands to run concurrently (default: CPU count; 1 for serial)",
     )
     args = parser.parse_args(argv)
 
@@ -407,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     if not errors:
         errors = check_repository(entries, args.root)
     if args.run and not errors:
-        errors = run_commands(entries, args.root, args.timeout)
+        errors = run_commands(entries, args.root, args.timeout, jobs=args.jobs)
 
     if errors:
         for error in errors:
