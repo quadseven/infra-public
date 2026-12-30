@@ -28,6 +28,8 @@ Run: python3 .github/scripts/check_private_leaks_test.py
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -40,6 +42,10 @@ from check_private_leaks import (
     DenyRule,
     HOUSEHOLD,
     PERSONAL_ALLOW_MARKER,
+    _load_input_text,
+    _load_rules,
+    _parse_args,
+    _run_text_or_diff_mode,
     build_patterns,
     compile_rules,
     deny_rules,
@@ -1494,6 +1500,86 @@ class DenyPrefilter(unittest.TestCase):
             p.calls = 0
         self.assertEqual(scan("clean non-ascii caf\u00e9 line", compiled, label="t"), [])
         self.assertEqual(sum(p.calls for p in proxies), 200)
+
+
+class CliHelpers(unittest.TestCase):
+    """Focused unit tests for private CLI parsing, rule loading, and input helpers."""
+
+    def test_parse_args_accepts_modes_and_rejects_missing_or_conflicting_modes(self):
+        args = _parse_args([
+            "--diff", "origin/main...HEAD",
+            "--allow-repo-ref", "o/alpha",
+            "--allow-repo-ref", "o/beta",
+            "--require-changes",
+            "--personal-data",
+            "--deny-list-ssm", "/some/param",
+        ])
+        self.assertEqual(args.diff, "origin/main...HEAD")
+        self.assertEqual(args.allow_repo_ref, ["o/alpha", "o/beta"])
+        self.assertTrue(args.require_changes)
+        self.assertTrue(args.personal_data)
+        self.assertEqual(args.deny_list_ssm, "/some/param")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as missing:
+                _parse_args([])
+            self.assertEqual(missing.exception.code, 2)
+            with self.assertRaises(SystemExit) as conflict:
+                _parse_args(["--staged", "--tree"])
+            self.assertEqual(conflict.exception.code, 2)
+
+    def test_load_rules_sorts_household_first_and_formats_coverage(self):
+        args = _parse_args(["--staged"])
+        loaded = _load_rules(args)
+        self.assertIsNotNone(loaded)
+        rules, coverage = loaded
+        self.assertIn("deny-list not configured", coverage)
+        self.assertGreater(len(rules), 0)
+
+        args_ssm = _parse_args(["--staged", "--deny-list-ssm", "/some/param"])
+        fake_deny = deny_rules(["alpha_term", "pat.synthetic@corp.invalid"])
+        with mock.patch("check_private_leaks.load_ssm_deny_list", return_value=fake_deny):
+            loaded_ssm = _load_rules(args_ssm)
+        self.assertIsNotNone(loaded_ssm)
+        ssm_rules, ssm_coverage = loaded_ssm
+        self.assertEqual(ssm_rules[0][0], HOUSEHOLD)
+        self.assertIn("2 deny-list terms, 1 household terms", ssm_coverage)
+
+    def test_load_rules_personal_data_fails_closed_when_no_household_terms(self):
+        args = _parse_args(["--staged", "--personal-data", "--deny-list-ssm", "/some/param"])
+        fake_deny = deny_rules(["alpha_term"])
+        err = io.StringIO()
+        with (
+            mock.patch("check_private_leaks.load_ssm_deny_list", return_value=fake_deny),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertIsNone(_load_rules(args))
+        self.assertIn("holds no household term", err.getvalue())
+
+    def test_load_input_text_preserves_raw_cr_and_fails_closed_on_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_path = Path(tmp) / "saved.diff"
+            diff_path.write_bytes(b"-deleted\rcontent\n+added\n")
+            args = _parse_args(["--diff-file", str(diff_path)])
+            loaded = _load_input_text(args)
+            self.assertEqual(loaded, ("-deleted\rcontent\n+added\n", str(diff_path)))
+
+            missing_args = _parse_args(["--text-file", str(Path(tmp) / "missing.txt")])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(_load_input_text(missing_args))
+            self.assertIn("FATAL: could not read", err.getvalue())
+
+    def test_run_text_or_diff_mode_exits_2_on_empty_require_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_path = Path(tmp) / "empty.diff"
+            empty_path.write_text("   \n", encoding="utf-8")
+            args = _parse_args(["--diff-file", str(empty_path), "--require-changes"])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = _run_text_or_diff_mode(args, RULES, "test coverage")
+            self.assertEqual(rc, 2)
+            self.assertIn("--require-changes was set but the diff is empty", err.getvalue())
 
 
 if __name__ == "__main__":
