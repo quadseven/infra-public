@@ -84,7 +84,7 @@ def check(templates: Path, target: Path, variant: str = "public") -> list[str]:
             local_headings = {title.casefold() for _, title in headings(local.decode())}
             for heading in OUTLINE:
                 if heading.casefold() not in local_headings:
-                    print(f"::warning file=AGENTS.md::missing repo outline heading: {heading}")
+                    errors.append(f"AGENTS.md: missing repo outline heading: {heading}")
     gemini = target / "GEMINI.md"
     if gemini.exists() and gemini.read_text(encoding="utf-8").strip() != "@AGENTS.md":
         errors.append("GEMINI.md: must contain only the @AGENTS.md pointer")
