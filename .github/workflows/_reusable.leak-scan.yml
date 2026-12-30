@@ -165,6 +165,11 @@ on:
         required: false
         type: string
         default: ""
+      example-addresses-file:
+        description: "Path, in the calling repo, of its list of made-up private addresses, one a line, each named in full (`#` starts a comment; a range or a pattern fails the check). They are no findings. In a pull request the list is read from the base commit, so a change cannot allow its own address: a new entry carries the line marker until it is merged. An issue's text is scanned without the list. Empty = no list."
+        required: false
+        type: string
+        default: ""
       deny-list-ssm-param:
         description: "SSM parameter holding terms with no generic shape (products, projects, people), ONE TERM PER LINE (a full name is one term; blank lines and # comments are ignored). A hit on a deny-list term is redacted in the log, never echoed. Empty = generic shapes only. When set, the aws-role-arn secret is REQUIRED and an unreadable parameter, or one with no active term, fails the check."
         required: false
@@ -480,6 +485,7 @@ jobs:
           EXTRA_REFS: ${{ inputs.allowed-repo-refs }}
           DENY_PARAM: ${{ steps.deny.outputs.param }}
           PERSONAL_DATA: ${{ inputs.personal-data }}
+          EXAMPLES_FILE: ${{ inputs.example-addresses-file }}
           # The title and body are NOT values here: the runner prints a step's
           # env into the log, which is public and outlives an edit of the
           # text. The step reads them from the event file instead.
@@ -503,6 +509,57 @@ jobs:
           # full tree all run the personal rules alone.
           if [ "$PERSONAL_DATA" = "true" ]; then
             args+=(--personal-data)
+          fi
+
+          # The list comes from a commit, never from the files of a pull
+          # request: read from its head, a change could add a real address and
+          # allow it in one go. A pull request that brings the first list finds
+          # none on its base, and nothing is allowed.
+          if [ -n "$EXAMPLES_FILE" ]; then
+            blob() { git -C _repo rev-parse --verify --quiet "$1:$EXAMPLES_FILE" || true; }
+            # Is the list at commit $1 one the scanner can read? Its copy is
+            # left for the scan; the scanner names a bad line by number only.
+            usable() {
+              git -C _repo show "$1:$EXAMPLES_FILE" > "$RUNNER_TEMP/example-addresses.txt"
+              : > "$RUNNER_TEMP/empty.txt"
+              python3 "$SCANNER" --text-file "$RUNNER_TEMP/empty.txt" \
+                --example-addresses "$RUNNER_TEMP/example-addresses.txt" > /dev/null
+            }
+            refuse() {
+              echo "::error::example-addresses-file '$EXAMPLES_FILE' $1 Failing closed."
+              echo "worst=2" >> "$GITHUB_OUTPUT"
+              exit 0
+            }
+            if [ "$MODE" = "full-tree" ]; then
+              [ -n "$(blob HEAD)" ] || refuse "is not in this commit."
+              args+=(--example-addresses "$RUNNER_TEMP/example-addresses.txt")
+              usable HEAD || refuse "is not usable."
+            elif [ "$EVENT" = "pull_request" ]; then
+              # The head's list is judged for its form alone, and only when this
+              # change touched it: a bad list is stopped on its way in, and a
+              # branch that merely carries an old copy is not blamed for it.
+              fork="$(git -C _repo merge-base "$BASE_SHA" "$HEAD_SHA" || true)"
+              at_fork=""
+              [ -z "$fork" ] || at_fork="$(blob "$fork")"
+              at_head="$(blob "$HEAD_SHA")"
+              if [ -z "$at_head" ]; then
+                [ -z "$at_fork" ] || refuse "is removed by this change while the caller still names it."
+                [ -n "$(blob "$BASE_SHA")" ] || refuse "is neither on the base commit nor in this change; if the default branch has it by now, join that branch."
+              elif [ "$at_head" != "$at_fork" ]; then
+                usable "$HEAD_SHA" || refuse "is not usable as this change leaves it."
+              fi
+              # A bad list on the base allows nothing, which is the stricter
+              # side, and lets the change that mends it pass.
+              if [ -z "$(blob "$BASE_SHA")" ]; then
+                echo "::notice::example-addresses-file '$EXAMPLES_FILE' is not on the base commit yet, so no address is allowed by it."
+              elif usable "$BASE_SHA"; then
+                args+=(--example-addresses "$RUNNER_TEMP/example-addresses.txt")
+              else
+                echo "::warning::example-addresses-file '$EXAMPLES_FILE' on the base commit is not usable, so no address is allowed by it until it is mended."
+              fi
+            else
+              echo "example addresses: not used for this event"
+            fi
           fi
 
           if [ "$MODE" = "full-tree" ]; then

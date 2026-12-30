@@ -54,6 +54,7 @@ from check_private_leaks import (
     load_ssm_deny_list,
     main as leaks_main,
     parse_deny_list,
+    parse_example_addresses,
     repo_ref_pattern,
     repo_url_pattern,
     scan,
@@ -119,6 +120,36 @@ class GenericShapes(unittest.TestCase):
     def test_mac_address(self):
         self.assertIn("mac-address", hits("a1:b2:c3:d4:e5:f6")[0])  # leak-guard-allow: fixture
 
+    def test_a_certificate_fingerprint_is_not_a_mac(self):
+        """A SHA-256 fingerprint is public, and holds five MAC shapes in a row."""
+        fingerprint = ":".join(f"{n:02x}" for n in range(160, 192))
+        for text in (fingerprint, fingerprint.upper(), f"SHA-256 {fingerprint}."):
+            self.assertEqual(hits(text), [], text)
+
+    def test_any_other_run_of_bytes_is_still_a_mac(self):
+        """Only 32 bytes are a fingerprint: 8 and 20 are hardware addresses too."""
+        for count in (6, 7, 8, 20, 31, 33):
+            run = ":".join(f"{n:02x}" for n in range(160, 160 + count))
+            for text in (run, f"face:{run}", f"mac:{run}", f"{run}: up"):
+                self.assertIn("mac-address", "".join(hits(text)), text)
+
+    def test_a_host_under_the_reserved_ending_is_an_example(self):
+        for text in (
+            "box.ts.example-home.invalid",  # leak-guard-allow: fixture
+            "https://box.ts.example-home.invalid:8443/x",  # leak-guard-allow: fixture
+            "it is box.ts.example-home.invalid.",  # leak-guard-allow: fixture
+        ):
+            self.assertEqual(hits(text), [], text)
+
+    def test_the_reserved_ending_must_be_the_end(self):
+        for text in (
+            "box.ts.example.invalid.com",  # leak-guard-allow: fixture
+            "box.ts.example.invalid-net",  # leak-guard-allow: fixture
+            "box.ts.example.invalidnet",  # leak-guard-allow: fixture
+            "box.ts.example.net",  # leak-guard-allow: fixture
+        ):
+            self.assertIn("tailnet-host", "".join(hits(text)), text)
+
     def test_version_string_is_not_a_mac(self):
         self.assertEqual(hits("timings 01:02:03 and 1.2.3"), [])
 
@@ -131,6 +162,71 @@ class GenericShapes(unittest.TestCase):
 
     def test_ip_at_end_of_sentence_is_still_caught(self):
         self.assertIn("rfc1918-ip", hits("the host was 10.1.2.3.")[0])  # leak-guard-allow: fixture
+
+
+class ExampleAddresses(unittest.TestCase):
+    """A repo's own list of made-up addresses, each named in full."""
+
+    LISTED = "10.1.2.3\n10.0.0.0/8\n100.64.7.9\n00:00:00:00:00:01\n"  # leak-guard-allow: fixture
+
+    def found(self, text: str) -> str:
+        rules = build_patterns(examples=parse_example_addresses(self.LISTED))
+        return "".join(hits(text, rules=rules))
+
+    def test_a_listed_address_is_no_finding(self):
+        for text in (
+            "10.1.2.3", "http://10.1.2.3:8787/x", "10.1.2.3:80", "it was 10.1.2.3.",  # leak-guard-allow: fixture
+            "10.0.0.0/8", "100.64.7.9,10.1.2.3", "00:00:00:00:00:01",  # leak-guard-allow: fixture
+        ):
+            self.assertEqual(self.found(text), "", text)
+
+    def test_an_address_beside_a_listed_one_is_found(self):
+        for text in ("10.1.2.3,10.1.2.4", "10.1.2.4 10.1.2.3"):  # leak-guard-allow: fixture
+            self.assertIn("rfc1918-ip", self.found(text), text)
+        self.assertIn("tailscale-ip", self.found("100.64.7.9 100.64.7.8"))  # leak-guard-allow: fixture
+        self.assertIn("mac-address", self.found("00:00:00:00:00:01 a1:b2:c3:d4:e5:f6"))  # leak-guard-allow: fixture
+
+    def test_only_the_exact_address_is_allowed(self):
+        """No longer number, no other mask, and no host of a listed network."""
+        for text in ("10.1.2.30", "110.1.2.3 10.1.2.33", "10.1.2.3/24", "10.0.0.0",  # leak-guard-allow: fixture
+                     "10.0.0.0/24", "10.0.0.0/80", "10.9.9.9"):  # leak-guard-allow: fixture
+            self.assertIn("rfc1918-ip", self.found(text), text)
+        self.assertIn("mac-address", self.found("00:00:00:00:00:01:02:03"))  # leak-guard-allow: fixture
+
+    def test_the_list_opens_no_other_rule(self):
+        self.assertIn("tailnet-host", self.found("box.ts.example.net 10.1.2.3"))  # leak-guard-allow: fixture
+
+    def test_blank_lines_and_comments_are_dropped(self):
+        raw = "# made up\n\n10.1.2.3  # the router\n10.1.2.3\n"  # leak-guard-allow: fixture
+        self.assertEqual(parse_example_addresses(raw), ["10.1.2.3"])  # leak-guard-allow: fixture
+
+    def test_an_entry_that_is_no_single_address_is_refused(self):
+        for entry in ("10.1.2", "10.1.2.*", "10.1.2.0-9", "10.1.2.300", "10.1.2.3/40",  # leak-guard-allow: fixture
+                      "203.0.113.7", "a name", "10.1.2.3 10.1.2.4", ".*", "00:00:00:00:01"):  # leak-guard-allow: fixture
+            with self.assertRaises(ValueError, msg=entry) as caught:
+                parse_example_addresses(f"\n{entry}\n")
+            self.assertEqual(str(caught.exception), "line 2")
+
+    def test_the_command_reads_the_list_and_names_its_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listed, text = Path(tmp, "list"), Path(tmp, "text.md")
+            listed.write_text("10.1.2.3\n")  # leak-guard-allow: fixture
+            text.write_text("10.1.2.3\n")  # leak-guard-allow: fixture
+            command = [sys.executable, "-B", str(SCRIPT), "--text-file", str(text)]
+
+            def run(*more: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*command, *more], capture_output=True, text=True)
+
+            self.assertEqual(run().returncode, 1)
+            out = run("--example-addresses", str(listed))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("1 example addresses allowed", out.stdout)
+            listed.write_text("10.1.2.*\n")
+            broken = run("--example-addresses", str(listed))
+            self.assertEqual(broken.returncode, 2)
+            self.assertIn("line 1", broken.stderr)
+            self.assertNotIn("10.1.2", broken.stderr)
+            self.assertEqual(run("--example-addresses", str(Path(tmp, "none"))).returncode, 2)
 
 
 class StrayMention(unittest.TestCase):
