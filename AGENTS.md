@@ -273,6 +273,18 @@ templates, and the `spark_cave` Python package.
   the leak scan and CI config freshness; the merge gate above makes a red one a
   blocker.
 
+## Checks
+
+Required on `main`: `Grug - Chief`, plus the PR workflows (`check.workflow-hygiene.yml`, `self-leak-scan.yml`, `self-template-drift.yml`, CodeQL, and CI config freshness). Run `python3 .github/scripts/validation_contract.py --run` locally before pushing.
+
+## Deploy
+
+There is no runtime service in this repository. Changes to reusable workflows reach callers when callers bump their pinned full-SHA `uses:` references; `check_private_leaks.py` is fetched from `main` by default.
+
+## Ownership
+
+Owned by the platform team. Reusable workflow inputs stay backward compatible for all callers across the organization.
+
 ## Notes on the shared section
 
 The section `How work moves here` above is synced. These lines are where this repo differs.
