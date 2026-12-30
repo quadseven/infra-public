@@ -244,9 +244,7 @@ templates, and the `spark_cave` Python package.
 - The commands in `.loom/validation.conf`: `python3 .github/scripts/validation_contract.py --run`.
   It skips the `spark_cave` steps below, the leak scan, CodeQL and CI config
   freshness.
-  It needs Python 3.11+ and Node 24. On macOS, `size_ratchet_test.py` fails while
-  `TMPDIR` passes through a symlink; prefix the command with
-  `TMPDIR="$(python3 -c 'import os,tempfile;print(os.path.realpath(tempfile.gettempdir()))')"`.
+  It needs Python 3.11+ and Node 24.
 - `python/spark_cave`, from that directory: `uvx ruff@0.15.10 check .`,
   `uvx ruff@0.15.10 format --check .`, `uv run --frozen pytest -q`.
 - Regenerate the reference after a workflow input changes:

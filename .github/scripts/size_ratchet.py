@@ -118,6 +118,20 @@ def evaluate(repo: Path, base: str, head: str, policy: str, records: str) -> tup
     return errors, lowered
 
 
+def _records_target(repo: Path, records: str) -> Path:
+    repo_root = repo.resolve()
+    target = repo_root / records
+    # No symlink inside the repository may redirect a privileged writer.
+    cur = repo_root
+    for part in PurePosixPath(records).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CheckError("writer records path must not traverse a symlink")
+    if not target.resolve().is_relative_to(repo_root):
+        raise CheckError("writer records path must stay within the repository")
+    return target
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("check", "lower"))
@@ -141,10 +155,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise CheckError("writer working tree is not at the requested head")
             if git(args.repo, "status", "--porcelain", "--untracked-files=all"):
                 raise CheckError("writer requires a clean working tree")
-            target = args.repo / records
-            # No symlink in the output path may redirect a privileged writer.
-            if any(parent.is_symlink() for parent in (target, *target.parents)):
-                raise CheckError("writer records path must not traverse a symlink")
+            target = _records_target(args.repo, records)
             old = document(args.repo, tree(args.repo, head), records)
             if lowered != old:
                 target.parent.mkdir(parents=True, exist_ok=True)
