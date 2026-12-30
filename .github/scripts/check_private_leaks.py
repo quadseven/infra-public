@@ -1110,8 +1110,8 @@ def _run_text_or_diff_mode(args: argparse.Namespace, rules, coverage: str) -> in
     return report(hits, coverage, args.personal_data)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+def main() -> int:
+    args = _parse_args()
     loaded = _load_rules(args)
     if loaded is None:
         return 2

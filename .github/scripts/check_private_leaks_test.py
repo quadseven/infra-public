@@ -847,9 +847,15 @@ def _run_in_process(
         os.environ.update(env)
         if stdin_text is not None:
             sys.stdin = io.StringIO(stdin_text)
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        # The scanner's file is copied letter for letter into other repositories,
+        # so the test sets the arguments and the file stays as it is.
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            mock.patch.object(sys, "argv", [str(SCRIPT), *argv]),
+        ):
             try:
-                rc = leaks_main(argv)
+                rc = leaks_main()
             except SystemExit as exc:
                 code = exc.code
                 rc = 0 if code is None else (code if isinstance(code, int) else 1)
