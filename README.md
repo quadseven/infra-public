@@ -71,10 +71,10 @@ request. `reusable_docs.py` generates the reference page from the workflows.
 | `_reusable.ci-config-freshness.yml` | fail a PR whose branch is missing CI config commits (workflows, actions, rulesets, validation contract) that landed on the base after it forked; see [`docs/ci-config-freshness.md`](docs/ci-config-freshness.md) |
 | `_reusable.aggregate-gate.yml` | one check a ruleset can require alone: fails when any other leg failed, was cancelled, skipped or never started ([guide](examples/aggregate-gate/README.md)) |
 | `_reusable.size-ratchet.yml` | enforce base-commit line ceilings and only lower oversized-file records on default-branch pushes ([guide](examples/size-ratchet/README.md)) |
-| `check.issue-close-completeness.yml` | reopen an issue closed as completed while its checkboxes are unticked |
-| `ticket-evidence.yml` | tick a ticket's boxes from the quoted evidence of a PR merged into the default branch (in a stack, put the evidence into the PR that lands there) or an allowed evidence comment; when no box is left, a closing keyword or a comment closes it, while `Refs` and `Part of` only tick; run recorded `Proof:` commands after a deploy or on a schedule and tick the boxes they prove, and keep one open issue while those runs fail; note a new ticket whose box names no proof |
+| `check.issue-close-completeness.yml` | reopen an issue closed while a box in it is unticked, unless the owner closed it by hand or another open ticket holds its boxes |
+| `ticket-evidence.yml` | tick a ticket's boxes from the quoted evidence of a PR merged into the default branch (in a stack, put the evidence into the PR that lands there) or an allowed evidence comment; when no box is left, a closing keyword or a comment closes it, while `Refs` and `Part of` only tick; keep one evidence comment per ticket, edited, and write nothing when nothing changed; run recorded `Proof:` commands after a deploy or on a schedule and tick the boxes they prove, and keep one open issue while those runs fail; note a new ticket whose box names no proof |
 | `_reusable.template-drift.yml` | check shared documentation against pinned templates on each pull request |
-| `sync.public-repo-docs.yml` | open a PR that syncs a repo's `AGENTS.md`/`CLAUDE.md` with `templates/public-repo/` |
+| `sync.public-repo-docs.yml` | open a PR that syncs a repo's `AGENTS.md`/`CLAUDE.md` with `templates/public-repo/`, or with its work rules alone (`variant: private`) |
 
 ## Run and test locally
 

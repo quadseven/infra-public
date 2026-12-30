@@ -7,6 +7,11 @@ on:
         description: "Full commit SHA of the canonical templates and check script. Use the same SHA as the workflow pin."
         required: true
         type: string
+      variant:
+        description: "public checks both files against templates/public-repo. private checks the work rules alone, cut from the same template."
+        required: false
+        type: string
+        default: public
       runner:
         description: "Runner label. Requires python3."
         required: false
@@ -47,9 +52,12 @@ jobs:
           ref: ${{ inputs.script-ref }}
           sparse-checkout: |
             templates/public-repo
+            templates/private-repo
             .github/scripts/template_drift.py
           sparse-checkout-cone-mode: false
           path: canonical
           persist-credentials: false
       - name: Check shared documentation
-        run: python3 canonical/.github/scripts/template_drift.py --templates canonical/templates/public-repo --target target
+        env:
+          VARIANT: ${{ inputs.variant }}
+        run: python3 canonical/.github/scripts/template_drift.py --templates canonical/templates/public-repo --target target --variant "$VARIANT"

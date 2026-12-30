@@ -95,9 +95,9 @@ test("bug class (b): fence with an info string still toggles code-block state", 
 });
 
 test("bug class (c): a real ATX header right after an unchecked bullet with no blank line does not swallow the bullet or get eaten as continuation", () => {
-  const body = ["- [ ] the last unchecked item", "## Out of scope", "", "- [ ] this one is exempt, ignored"].join("\n");
+  const body = ["- [ ] the last unchecked item", "## Out of scope", "", "- [ ] this one is under a heading that excuses nothing"].join("\n");
   const result = findUncheckedItems(body);
-  assert.deepEqual(result, ["the last unchecked item"]);
+  assert.deepEqual(result, ["the last unchecked item", "this one is under a heading that excuses nothing"]);
 });
 
 // KNOWN BUG, tracked in #58: isBoldHeader IS correctly gated to
@@ -125,40 +125,40 @@ test("bug class (c): a **bold** line with nothing open is not mistaken for an it
 });
 
 for (const heading of ["Out of scope", "Blocked by", "Reverse-if-wrong", "Candidate", "Further notes"]) {
-  test(`bug class (d): unchecked item under exempt section "${heading}" is ignored`, () => {
-    const body = ["## Acceptance criteria", "", "- [ ] a real open item", "", `## ${heading}`, "", "- [ ] exempt, not counted"].join(
+  test(`an unchecked item under "${heading}" counts: no heading excuses an open box`, () => {
+    const body = ["## Acceptance criteria", "", "- [ ] a real open item", "", `## ${heading}`, "", "- [ ] one more"].join(
       "\n",
     );
-    assert.deepEqual(findUncheckedItems(body), ["a real open item"]);
+    assert.deepEqual(findUncheckedItems(body), ["a real open item", "one more"]);
   });
 }
 
-test("bug class (d): leaving an exempt section for a normal section resumes counting", () => {
+test("bug class (d): items before and after a section change both count", () => {
   const body = [
     "## Out of scope",
     "",
-    "- [ ] exempt one",
+    "- [ ] one under Out of scope",
     "",
     "## Test plan",
     "",
     "- [ ] this one counts",
   ].join("\n");
-  assert.deepEqual(findUncheckedItems(body), ["this one counts"]);
+  assert.deepEqual(findUncheckedItems(body), ["one under Out of scope", "this one counts"]);
 });
 
-test("bug class (d): a new bullet inside an exempt section resets tracking state (does not leak into the next real section)", () => {
+test("bug class (d): a wrapped item under Out of scope does not leak into the next section", () => {
   const body = [
     "## Out of scope",
     "",
-    "- [ ] exempt item that wraps",
-    "  more exempt continuation",
-    "- [ ] second exempt item",
+    "- [ ] an item that wraps",
+    "  and goes on",
+    "- [ ] a second item",
     "",
     "## Acceptance criteria",
     "",
     "- [ ] real item",
   ].join("\n");
-  assert.deepEqual(findUncheckedItems(body), ["real item"]);
+  assert.deepEqual(findUncheckedItems(body), ["an item that wraps and goes on", "a second item", "real item"]);
 });
 
 test("item text is capped at 150 characters", () => {
@@ -226,14 +226,14 @@ test("checkboxes inside a fenced code block are not criteria", () => {
 });
 
 test("checkboxes under Out of scope do not make a criteria-free issue look complete", () => {
-  const body = "## What\n\nProse only.\n\n## Out of scope\n\n- [x] later thing\n- [ ] other thing\n";
+  const body = "## What\n\nProse only.\n\n## Out of scope\n\n- [x] later thing\n- [x] other thing\n";
   assert.equal(parseChecklist(body).total, 0);
   assert.equal(classify(body).state, "no-criteria");
 });
 
-test("an unchecked Out of scope item does not block a complete issue", () => {
+test("an unchecked Out of scope item keeps an otherwise complete issue open", () => {
   const body = "## Acceptance criteria\n\n- [x] done\n\n## Out of scope\n\n- [ ] later\n";
-  assert.deepEqual(classify(body), { state: "all-checked", unchecked: [], total: 1 });
+  assert.deepEqual(classify(body), { state: "open-items", unchecked: ["later"], total: 1 });
 });
 
 test("classify: some unchecked is open-items", () => {
@@ -276,12 +276,13 @@ test("only the guard's own notes match, and only with the marker first", () => {
 
 const { reopenNote, findReopenNote, reopenCount, REOPEN_MARKER } = require("./parse.js");
 
-test("the reopen note carries its marker, lists the items and names the way out", () => {
+test("the reopen note carries its marker, lists the items and names no way round", () => {
   const note = reopenNote(["a", "b"]);
   assert.ok(note.startsWith(REOPEN_MARKER));
   assert.match(note, /- \[ \] a\n- \[ \] b/);
   assert.match(note, /2 unchecked item\(s\)/);
-  assert.match(note, /Out of scope/);
+  assert.match(note, /whatever the reason/);
+  assert.doesNotMatch(note, /force-close|goes under/);
   assert.doesNotMatch(note, /\(reopen/);
   assert.match(reopenNote(["a"], 3), /\(reopen 3\)/);
 });
@@ -312,9 +313,9 @@ test("EXEMPT_RE is exported and matches all exempt section names", () => {
   assert.equal(EXEMPT_RE.test("acceptance criteria"), false);
 });
 
-test("bold exempt header skips subsequent boxes when not tracking a bullet", () => {
-  const body = ["## Acceptance criteria", "", "- [x] done", "", "**Out of scope**", "", "- [ ] ignored"].join("\n");
-  assert.deepEqual(parseChecklist(body), { unchecked: [], total: 1 });
+test("a bold Out of scope header excuses no open box", () => {
+  const body = ["## Acceptance criteria", "", "- [x] done", "", "**Out of scope**", "", "- [ ] later"].join("\n");
+  assert.deepEqual(parseChecklist(body), { unchecked: ["later"], total: 1 });
 });
 
 test("bold line immediately after an open bullet flushes it without entering an exempt section", () => {
@@ -333,4 +334,31 @@ test("continuation text is capped at 150 characters across multiple lines", () =
 test("consecutive mixed hyphen and asterisk bullets all count and flush in order", () => {
   const body = ["- [ ] first", "* [ ] second", "- [x] third", "* [X] fourth", "- [ ] fifth"].join("\n");
   assert.deepEqual(parseChecklist(body), { unchecked: ["first", "second", "fifth"], total: 5 });
+});
+
+// The same rows as the guard that refuses the close before it is sent.
+for (const line of ["* [ ] open", "+ [ ] open", "1. [ ] open", "2) [ ] open", "  - [ ] open", "> - [ ] open", "- [\t] open", "- 1. [ ] open", "- [ ] open\r"]) {
+  test(`a box in any form counts: ${JSON.stringify(line)}`, () => {
+    assert.deepEqual(findUncheckedItems(`- [x] done\n${line}\n- [x] done`), ["open"]);
+  });
+}
+
+test("an unchecked box with no text counts", () => {
+  assert.deepEqual(findUncheckedItems("- [ ]\n- [x] done"), ["(a box with no text)"]);
+});
+
+test("an example in any code fence is no box, and a box after it counts", () => {
+  for (const [open, inner, close] of [["```", "x", "```"], ["~~~md", "```", "~~~"], ["````", "```", "````"]]) {
+    const body = [open, inner, "- [ ] an example", close, "- [ ] real"].join("\n");
+    assert.deepEqual(findUncheckedItems(body), ["real"], open);
+  }
+});
+
+test("a fence that never ends hides no box", () => {
+  const body = ["> ```", "> an example", "", "- [ ] open", "- [x] done", "- [ ] also open"].join("\n");
+  assert.deepEqual(findUncheckedItems(body), ["open", "also open"]);
+});
+
+test("a link with an empty label is no box", () => {
+  assert.equal(parseChecklist("- [ ](https://example.com) a link").total, 0);
 });

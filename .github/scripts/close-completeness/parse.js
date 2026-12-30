@@ -9,18 +9,43 @@
 //
 // This module owns ONLY the markdown state machine: body string in,
 // unchecked-item list out. No GitHub API access here - the workflow step
-// keeps all Octokit/`core` I/O and the escape-hatch checks (closed reason,
-// force-close/wontfix labels).
+// keeps all Octokit/`core` I/O.
+//
+// An unticked box counts under every heading: a ticket is never closed while
+// one of its boxes is unticked. EXEMPT_RE only decides which sections hold
+// criteria, for the "no criteria" state and for the ticket evidence workflow.
 
 const EXEMPT_RE = /out of scope|blocked by|reverse-if-wrong|candidate|further notes|notes$/;
-const FENCE_RE = /^```[^`]*$/;
+const FENCE_RE = /^(?:>\s*)*(`{3,}(?=[^`]*$)|~{3,})(.*)$/;
 const ATX_HEADER_RE = /^#{1,6}\s+/;
 const BOLD_HEADER_RE = /^(\*\*|__)[^*\n]*(\*\*)/;
-const LIST_ITEM_RE = /^[-*]\s+\[([ xX])\]\s+(.*)/;
+const LIST_ITEM_RE = /^(?:>\s*)*(?:(?:[-*+]|\d+[.)])\s+)+\[([\sxX])\](?:\s+(.*)|$)/;
+const NO_TEXT = "(a box with no text)";
 const MAX_ITEM_LENGTH = 150;
 
-function isFenceLine(line) {
-  return FENCE_RE.test(line);
+/**
+ * For each line, whether it belongs to a fenced block. A block ends with its
+ * own mark, at least as long, and nothing after it. One that never ends hides
+ * nothing below its first line: GitHub may have ended it with the quote or the
+ * list item it stands in.
+ */
+function fencedLines(lines) {
+  const fenced = lines.map(() => false);
+  let fence = "";
+  let start = 0;
+  lines.forEach((line, i) => {
+    const mark = FENCE_RE.exec(line);
+    if (!fence) {
+      if (!mark) return;
+      fence = mark[1];
+      start = i;
+      fenced[i] = true;
+    } else if (mark && mark[1].startsWith(fence) && !mark[2].trim()) {
+      fenced.fill(true, start, i + 1);
+      fence = "";
+    }
+  });
+  return fenced;
 }
 
 /**
@@ -44,14 +69,14 @@ function resetBullet(state) {
 }
 
 function flushPendingBullet(state) {
-  if (!state.skippingSection && state.currentBulletChecked === false && state.currentBulletText.trim()) {
+  if (state.currentBulletChecked === false && state.currentBulletText.trim()) {
     state.uncheckedItems.push(state.currentBulletText.trim());
   }
   resetBullet(state);
 }
 
 function handleCheckboxLine(state, match) {
-  state.total += 1;
+  if (!state.exemptSection) state.total += 1;
   // Flush any still-open unchecked bullet before starting to track this one (#58).
   flushPendingBullet(state);
 
@@ -62,7 +87,7 @@ function handleCheckboxLine(state, match) {
   }
 
   state.currentBulletChecked = false;
-  state.currentBulletText = match[2].slice(0, MAX_ITEM_LENGTH);
+  state.currentBulletText = (match[2] || NO_TEXT).slice(0, MAX_ITEM_LENGTH);
 }
 
 function handleContinuationLine(state, line) {
@@ -82,11 +107,12 @@ function handleContinuationLine(state, line) {
 
 /**
  * Parse the checklist in an issue body: the unchecked (`- [ ]`) acceptance/
- * test items, and how many checkbox items there are IN TOTAL (checked or
- * not). Fenced code blocks and exempt sections (Out of scope / Blocked by /
- * Reverse-if-wrong / Candidate / Further notes) count for neither. Each
- * unchecked item is capped at 150 characters and multi-line
- * (continuation-wrapped) bullets are tracked across lines.
+ * test items under every heading, and how many criteria there are IN TOTAL
+ * (checked or not). Fenced code blocks count for neither. A box in an exempt
+ * section (Out of scope / Blocked by / Reverse-if-wrong / Candidate / Further
+ * notes) is no criterion, so it is not in the total. Each unchecked item is
+ * capped at 150 characters and multi-line (continuation-wrapped) bullets are
+ * tracked across lines.
  *
  * `total` exists because "nothing unchecked" means two different things: every
  * criterion was met, or there were no criteria to meet. The guard used to
@@ -96,33 +122,22 @@ function handleContinuationLine(state, line) {
  * @returns {{unchecked: string[], total: number}}
  */
 function parseChecklist(body) {
-  const lines = (body || "").split("\n");
+  const lines = (body || "").split("\n").map((raw) => raw.trim());
+  const fenced = fencedLines(lines);
   const state = {
-    inCodeBlock: false,
-    skippingSection: false,
+    exemptSection: false,
     currentBulletChecked: null,
     currentBulletText: "",
     uncheckedItems: [],
     total: 0,
   };
 
-  for (const raw of lines) {
-    const line = raw.trim();
-
-    if (isFenceLine(line)) {
-      state.inCodeBlock = !state.inCodeBlock;
-      continue;
-    }
-    if (state.inCodeBlock) continue;
+  for (const [i, line] of lines.entries()) {
+    if (fenced[i]) continue;
 
     if (isSectionHeader(line, state.currentBulletChecked !== null)) {
       flushPendingBullet(state);
-      state.skippingSection = isExemptHeader(line);
-      continue;
-    }
-
-    if (state.skippingSection) {
-      if (/^[-*]\s+\[/.test(line)) resetBullet(state);
+      state.exemptSection = isExemptHeader(line);
       continue;
     }
 
@@ -150,7 +165,7 @@ function findUncheckedItems(body) {
 
 /**
  * Three states, not two:
- *   "open-items"  some criteria, at least one unchecked -> not done
+ *   "open-items"  at least one unchecked box, anywhere  -> not done
  *   "all-checked" some criteria, all checked            -> done
  *   "no-criteria" no checkbox criteria at all           -> unknowable
  * The third is not a pass: a guard that examined nothing cannot say the work
@@ -221,29 +236,30 @@ function hasNoCriteriaNote(comments) {
 const REOPEN_MARKER = "<!-- close-completeness:reopened -->";
 
 /**
- * The note posted when the guard reopens a completed close that still has
+ * The note posted when the guard reopens a ticket that was closed with
  * unchecked items. It carries a marker so a later reopen of the same issue
  * edits this one comment instead of posting another (two completed closes
  * of one issue over a manual-only box produced two reopen comments).
  *
- * The text names the way out for a box no agent can prove (a manual app
- * action, a person's sign-in): move it under Out of scope with the reason,
- * which the parser exempts, rather than closing again over it.
+ * The text says what to do with a box no agent can prove: the ticket stays
+ * open for the maintainer to decide.
  *
  * @param {string[]} items the unchecked items
  * @param {number} [count] how many times the guard has reopened this issue
+ * @param {string} [why] why it does not count as folded into another ticket
  * @returns {string}
  */
-function reopenNote(items, count = 1) {
+function reopenNote(items, count = 1, why = "") {
   const list = (items || []).map((i) => `- [ ] ${i}`).join("\n");
   const times = count > 1 ? ` (reopen ${count})` : "";
   return (
     `${REOPEN_MARKER}\n` +
-    `\ud83d\udea7 **Reopened by the close-completeness guard**${times} \u2014 closed as *completed* but still has ${(items || []).length} unchecked item(s):\n\n${list}\n\n` +
-    "Finish + check them, or close it **as \"not planned\"** / add a `force-close` label. " +
-    "A box nobody can prove from here (a manual app action, a person's sign-in) goes under `## Out of scope` with the reason, " +
-    "or the ticket stays open with `awaiting-live-check`; closing again over it only reopens it again. " +
-    "Exempt sections (Out of scope / Blocked by / Reverse-if-wrong / Candidate / Further notes) are not counted. " +
+    `\ud83d\udea7 **Reopened by the close-completeness guard**${times} \u2014 closed but still has ${(items || []).length} unchecked item(s):\n\n${list}\n\n` +
+    "A ticket is never closed while one of its boxes is unticked, whatever the reason, label or heading. " +
+    "Tick a box only with its proof beside it; do not take it out, strike it or reword it. " +
+    "A ticket that looks dead, or a box nobody can prove from here, stays open with one comment that says why, for the maintainer to decide. " +
+    "The one exception is a ticket closed as not planned with the comment \"Folded into URL\", when that open ticket holds each open box word for word, with this ticket's number behind it. " +
+    (why ? `Here ${why}. ` : "") +
     "A later reopen edits this comment rather than adding another."
   );
 }

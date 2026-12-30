@@ -95,8 +95,8 @@ test("a box in an exempt section is never matched", () => {
 });
 
 test("an unticked quote with a Proof line is a pending proof", () => {
-  const r = E.applyEvidence(TICKET, [{ text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh run list`" }], { allowProofs: true });
-  assert.deepEqual(r.pending, [{ text: "The guard runs on the deployed runner", proof: "`gh run list`" }]);
+  const r = E.applyEvidence(TICKET, [{ text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh pr checks 3`" }], { allowProofs: true });
+  assert.deepEqual(r.pending, [{ text: "The guard runs on the deployed runner", proof: "`gh pr checks 3`" }]);
   assert.equal(r.body, TICKET);
 });
 
@@ -113,8 +113,16 @@ const ALL = [
 
 test("the last box ticked by a closing keyword, an evidence comment or a proof run closes the ticket", () => {
   const r = E.applyEvidence(TICKET, ALL);
+  const all = r.body.replace("- [ ] Exempt box", "- [x] Exempt box");
   for (const kind of ["closes", "proven"]) {
-    assert.deepEqual(E.closeDecision({ kind, body: r.body }), { close: true, why: "every box is ticked with evidence" }, kind);
+    assert.deepEqual(E.closeDecision({ kind, body: all }), { close: true, why: "every box is ticked with evidence" }, kind);
+  }
+});
+
+test("an open box under Out of scope keeps the ticket open too", () => {
+  const r = E.applyEvidence(TICKET, ALL);
+  for (const kind of ["closes", "proven"]) {
+    assert.deepEqual(E.closeDecision({ kind, body: r.body }), { close: false, why: "1 box(es) are still open" }, kind);
   }
 });
 
@@ -138,7 +146,7 @@ test("a Part of link never closes, even with every box ticked", () => {
 
 test("an open box keeps the ticket open", () => {
   const r = E.applyEvidence(TICKET, ALL.slice(0, 1));
-  assert.deepEqual(E.closeDecision({ kind: "closes", body: r.body }), { close: false, why: "1 box(es) are still open" });
+  assert.deepEqual(E.closeDecision({ kind: "closes", body: r.body }), { close: false, why: "2 box(es) are still open" });
 });
 
 test("open sub-issues block the close", () => {
@@ -160,16 +168,16 @@ test("a ticket with no boxes does not close", () => {
 test("the evidence comment carries the marker, the source and every outcome", () => {
   const r = E.applyEvidence(TICKET, [
     ...ALL.slice(0, 1),
-    { text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh run list`" },
+    { text: "The guard runs on the deployed runner", ticked: false, evidence: "", proof: "`gh pr checks 3`" },
     { text: "Nope", ticked: true, evidence: "e", proof: "" },
   ], { allowProofs: true });
   const text = E.evidenceComment({ source: "merged pull request #5, merge abc", result: r, decision: E.closeDecision({ kind: "closes", body: r.body }) });
   assert.ok(text.startsWith(E.MARKER));
   assert.match(text, /merged pull request #5, merge abc/);
   assert.match(text, /- \[x\] The parser keeps a box split\n {2}Evidence: test_split passed/);
-  assert.match(text, /Proof: `gh run list`/);
+  assert.match(text, /Proof: `gh pr checks 3`/);
   assert.match(text, /Nope: no ticket box has this exact text/);
-  assert.match(text, /Left open: 1 box\(es\) are still open\./);
+  assert.match(text, /Left open: 2 box\(es\) are still open\./);
   assert.doesNotMatch(text, /—/);
 });
 

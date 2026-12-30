@@ -28,6 +28,8 @@ Run: python3 .github/scripts/check_private_leaks_test.py
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -37,12 +39,20 @@ from pathlib import Path
 from unittest import mock
 
 from check_private_leaks import (
+    DenyRule,
+    HOUSEHOLD,
     PERSONAL_ALLOW_MARKER,
+    _load_input_text,
+    _load_rules,
+    _parse_args,
+    _run_text_or_diff_mode,
     build_patterns,
+    compile_rules,
     deny_rules,
     deny_rule,
     load_ssm_deny_list,
     parse_deny_list,
+    parse_example_addresses,
     repo_ref_pattern,
     repo_url_pattern,
     scan,
@@ -108,6 +118,36 @@ class GenericShapes(unittest.TestCase):
     def test_mac_address(self):
         self.assertIn("mac-address", hits("a1:b2:c3:d4:e5:f6")[0])  # leak-guard-allow: fixture
 
+    def test_a_certificate_fingerprint_is_not_a_mac(self):
+        """A SHA-256 fingerprint is public, and holds five MAC shapes in a row."""
+        fingerprint = ":".join(f"{n:02x}" for n in range(160, 192))
+        for text in (fingerprint, fingerprint.upper(), f"SHA-256 {fingerprint}."):
+            self.assertEqual(hits(text), [], text)
+
+    def test_any_other_run_of_bytes_is_still_a_mac(self):
+        """Only 32 bytes are a fingerprint: 8 and 20 are hardware addresses too."""
+        for count in (6, 7, 8, 20, 31, 33):
+            run = ":".join(f"{n:02x}" for n in range(160, 160 + count))
+            for text in (run, f"face:{run}", f"mac:{run}", f"{run}: up"):
+                self.assertIn("mac-address", "".join(hits(text)), text)
+
+    def test_a_host_under_the_reserved_ending_is_an_example(self):
+        for text in (
+            "box.ts.example-home.invalid",  # leak-guard-allow: fixture
+            "https://box.ts.example-home.invalid:8443/x",  # leak-guard-allow: fixture
+            "it is box.ts.example-home.invalid.",  # leak-guard-allow: fixture
+        ):
+            self.assertEqual(hits(text), [], text)
+
+    def test_the_reserved_ending_must_be_the_end(self):
+        for text in (
+            "box.ts.example.invalid.com",  # leak-guard-allow: fixture
+            "box.ts.example.invalid-net",  # leak-guard-allow: fixture
+            "box.ts.example.invalidnet",  # leak-guard-allow: fixture
+            "box.ts.example.net",  # leak-guard-allow: fixture
+        ):
+            self.assertIn("tailnet-host", "".join(hits(text)), text)
+
     def test_version_string_is_not_a_mac(self):
         self.assertEqual(hits("timings 01:02:03 and 1.2.3"), [])
 
@@ -120,6 +160,71 @@ class GenericShapes(unittest.TestCase):
 
     def test_ip_at_end_of_sentence_is_still_caught(self):
         self.assertIn("rfc1918-ip", hits("the host was 10.1.2.3.")[0])  # leak-guard-allow: fixture
+
+
+class ExampleAddresses(unittest.TestCase):
+    """A repo's own list of made-up addresses, each named in full."""
+
+    LISTED = "10.1.2.3\n10.0.0.0/8\n100.64.7.9\n00:00:00:00:00:01\n"  # leak-guard-allow: fixture
+
+    def found(self, text: str) -> str:
+        rules = build_patterns(examples=parse_example_addresses(self.LISTED))
+        return "".join(hits(text, rules=rules))
+
+    def test_a_listed_address_is_no_finding(self):
+        for text in (
+            "10.1.2.3", "http://10.1.2.3:8787/x", "10.1.2.3:80", "it was 10.1.2.3.",  # leak-guard-allow: fixture
+            "10.0.0.0/8", "100.64.7.9,10.1.2.3", "00:00:00:00:00:01",  # leak-guard-allow: fixture
+        ):
+            self.assertEqual(self.found(text), "", text)
+
+    def test_an_address_beside_a_listed_one_is_found(self):
+        for text in ("10.1.2.3,10.1.2.4", "10.1.2.4 10.1.2.3"):  # leak-guard-allow: fixture
+            self.assertIn("rfc1918-ip", self.found(text), text)
+        self.assertIn("tailscale-ip", self.found("100.64.7.9 100.64.7.8"))  # leak-guard-allow: fixture
+        self.assertIn("mac-address", self.found("00:00:00:00:00:01 a1:b2:c3:d4:e5:f6"))  # leak-guard-allow: fixture
+
+    def test_only_the_exact_address_is_allowed(self):
+        """No longer number, no other mask, and no host of a listed network."""
+        for text in ("10.1.2.30", "110.1.2.3 10.1.2.33", "10.1.2.3/24", "10.0.0.0",  # leak-guard-allow: fixture
+                     "10.0.0.0/24", "10.0.0.0/80", "10.9.9.9"):  # leak-guard-allow: fixture
+            self.assertIn("rfc1918-ip", self.found(text), text)
+        self.assertIn("mac-address", self.found("00:00:00:00:00:01:02:03"))  # leak-guard-allow: fixture
+
+    def test_the_list_opens_no_other_rule(self):
+        self.assertIn("tailnet-host", self.found("box.ts.example.net 10.1.2.3"))  # leak-guard-allow: fixture
+
+    def test_blank_lines_and_comments_are_dropped(self):
+        raw = "# made up\n\n10.1.2.3  # the router\n10.1.2.3\n"  # leak-guard-allow: fixture
+        self.assertEqual(parse_example_addresses(raw), ["10.1.2.3"])  # leak-guard-allow: fixture
+
+    def test_an_entry_that_is_no_single_address_is_refused(self):
+        for entry in ("10.1.2", "10.1.2.*", "10.1.2.0-9", "10.1.2.300", "10.1.2.3/40",  # leak-guard-allow: fixture
+                      "203.0.113.7", "a name", "10.1.2.3 10.1.2.4", ".*", "00:00:00:00:01"):  # leak-guard-allow: fixture
+            with self.assertRaises(ValueError, msg=entry) as caught:
+                parse_example_addresses(f"\n{entry}\n")
+            self.assertEqual(str(caught.exception), "line 2")
+
+    def test_the_command_reads_the_list_and_names_its_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listed, text = Path(tmp, "list"), Path(tmp, "text.md")
+            listed.write_text("10.1.2.3\n")  # leak-guard-allow: fixture
+            text.write_text("10.1.2.3\n")  # leak-guard-allow: fixture
+            command = [sys.executable, "-B", str(SCRIPT), "--text-file", str(text)]
+
+            def run(*more: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*command, *more], capture_output=True, text=True)
+
+            self.assertEqual(run().returncode, 1)
+            out = run("--example-addresses", str(listed))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("1 example addresses allowed", out.stdout)
+            listed.write_text("10.1.2.*\n")
+            broken = run("--example-addresses", str(listed))
+            self.assertEqual(broken.returncode, 2)
+            self.assertIn("line 1", broken.stderr)
+            self.assertNotIn("10.1.2", broken.stderr)
+            self.assertEqual(run("--example-addresses", str(Path(tmp, "none"))).returncode, 2)
 
 
 class StrayMention(unittest.TestCase):
@@ -440,7 +545,7 @@ class DiffSemantics(unittest.TestCase):
         leaking = text + "+the new host is 10.1.2.4\n"  # leak-guard-allow: fixture
         found = hits(leaking, diff_mode=True)
         self.assertEqual(len(found), 1, found)
-        self.assertIn(":4 ", found[0])
+        self.assertIn("t:12  [", found[0])  # its line in the new version
 
     def test_markdown_bullet_is_scanned_in_text_mode(self):
         # The same leading `-` that means "removal" in a diff means "bullet" in
@@ -647,20 +752,45 @@ class DenyRuleAnchoring(unittest.TestCase):
         self.assertIsNone(deny_rule("a.b").search("axb"))
 
 
-class DenyListRedaction(unittest.TestCase):
-    """Findings print to a PUBLIC log. A deny-list hit must never echo the
-    protected term there; a shape hit still shows its match."""
+class NothingIsEchoed(unittest.TestCase):
+    """Findings print to a public log, which keeps what an edit takes out of the
+    text. So a hit is a place and a rule, never the match nor its length."""
 
-    def test_deny_hit_is_redacted(self):
+    ADDED = (
+        "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n"
+        "@@ -4,0 +5,2 @@\n+fine\n+at 10.1.2.3\n"  # leak-guard-allow: fixture
+        "@@ -9 +11 @@ ctx\n-old\n+at 10.1.2.4\n"  # leak-guard-allow: fixture
+    )
+
+    def test_a_listed_term_and_a_shape_are_named_by_rule_only(self):
         rules = RULES + [("deny-list", deny_rule("zyxwv"), "denied")]
-        out = scan("hello zyxwv here", rules, label="t")
-        self.assertEqual(len(out), 1)
-        self.assertNotIn("zyxwv", out[0].lower())
-        self.assertIn("<redacted, 5 chars>", out[0])
+        self.assertEqual(
+            scan("x\nhello zyxwv at 10.1.2.3", rules, label="t"),  # leak-guard-allow: fixture
+            ["  t:2  [rfc1918-ip] - a private-range IP address", "  t:2  [deny-list] - denied"],
+        )
 
-    def test_shape_hit_is_still_shown(self):
-        out = hits("host 10.1.2.3")  # leak-guard-allow: fixture
-        self.assertIn("10.1.2.3", out[0])  # leak-guard-allow: fixture
+    def test_a_rule_that_hits_twice_on_a_line_is_named_once(self):
+        rules = [("deny-list", deny_rule(t), "denied") for t in ("zyxwv", "vwxyz")]
+        self.assertEqual(scan("zyxwv vwxyz zyxwv", rules, label="t"), ["  t:1  [deny-list] - denied"])
+
+    def test_a_diff_hit_names_the_file_and_its_new_line(self):
+        found = hits(self.ADDED, diff_mode=True)
+        self.assertEqual([h.split("  [")[0] for h in found], ["  t docs/a.md:6", "  t docs/a.md:11"])
+
+    def test_context_lines_count_toward_the_line_number(self):
+        text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n one\n two\n+at 10.1.2.3\n"  # leak-guard-allow: fixture
+        self.assertEqual(hits(text, diff_mode=True)[0].split("  [")[0], "  t x:3")
+
+    def test_a_file_name_that_is_a_hit_is_not_the_place_of_another(self):
+        name = "srv" + "-thing-01"
+        found = hits(self.ADDED.replace("docs/a.md", f"docs/{name}.md"), diff_mode=True)
+        self.assertEqual(len(found), 3)
+        for hit in found:
+            self.assertNotIn(name, hit)
+
+    def test_an_added_line_that_looks_like_a_file_header_is_scanned(self):
+        text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+++ at 10.1.2.3\n"  # leak-guard-allow: fixture
+        self.assertEqual(len(hits(text, diff_mode=True)), 1)
 
 
 class CliAgainstRealGit(unittest.TestCase):
@@ -702,7 +832,8 @@ class CliAgainstRealGit(unittest.TestCase):
     def test_seeded_leak_exits_1(self):
         out = self._cli("--diff", f"{self.base}...{self.head}")
         self.assertEqual(out.returncode, 1, out.stderr)
-        self.assertIn("rfc1918-ip", out.stderr)
+        self.assertIn("notes.md:1  [rfc1918-ip]", out.stderr)
+        self.assertNotIn("10.9.8.7", out.stdout + out.stderr)  # leak-guard-allow: fixture
 
     def test_clean_range_exits_0(self):
         out = self._cli("--diff", f"{self.base}...{self.base}")
@@ -735,7 +866,8 @@ class CliAgainstRealGit(unittest.TestCase):
         body.write_text("- deploy touched 192.168.7.7 tonight\n")  # leak-guard-allow: fixture
         out = self._cli("--text-file", str(body))
         self.assertEqual(out.returncode, 1, out.stdout)
-        self.assertIn("rfc1918-ip", out.stderr)
+        self.assertIn("body.md:1  [rfc1918-ip]", out.stderr)
+        self.assertNotIn("192.168.7.7", out.stdout + out.stderr)  # leak-guard-allow: fixture
 
     def test_own_repo_ref_needs_the_flag(self):
         body = self.repo / "ref.md"
@@ -830,7 +962,6 @@ class TreeMode(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stdout)
         self.assertIn("docs/notes.md:2", out.stderr)
         self.assertIn("rfc1918-ip", out.stderr)
-        self.assertIn("<redacted, 8 chars>", out.stderr)
         self.assertNotIn("10.9.8.7", out.stdout + out.stderr)  # leak-guard-allow: fixture
 
     def test_file_name_is_scanned_too(self):
@@ -864,8 +995,8 @@ class TreeMode(unittest.TestCase):
         finally:
             os.chdir(cwd)
         self.assertEqual(len(found), 1)
+        self.assertIn("[deny-list]", found[0])
         self.assertNotIn("zyxwv", found[0])
-        self.assertIn("<redacted, 5 chars>", found[0])
 
     def test_outside_a_git_repo_exits_2(self):
         with tempfile.TemporaryDirectory() as bare:
@@ -920,7 +1051,7 @@ class PersonalData(unittest.TestCase):
         hits = self.hits("owner = pat.synthetic@corp.invalid")
         self.assertEqual(len(hits), 1)
         self.assertNotIn("pat.synthetic", hits[0])
-        self.assertIn("redacted", hits[0])
+        self.assertIn("[personal-deny-list]", hits[0])
 
     def test_household_street_is_refused(self):
         self.assertEqual(len(self.hits("ship to 742 evergreen terrace")), 1)
@@ -976,7 +1107,7 @@ class PersonalData(unittest.TestCase):
         ):
             hits = scan(line, RULES, label="t")
             self.assertEqual(len(hits), 1, line)
-            self.assertIn("redacted", hits[0], line)
+            self.assertNotIn(line, hits[0])
 
     def test_ordinals_and_state_codes_in_prose_are_not_addresses(self):
         for line in (
@@ -1316,6 +1447,235 @@ class PersonalDataCli(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("b.txt:2", out.stderr)
         self.assertNotIn("kim.synthetic", out.stdout + out.stderr)
+
+
+class _CountingPattern:
+    """Regex proxy that counts .search invocations for deterministic scaling tests."""
+
+    def __init__(self, pattern):
+        self._pattern = pattern
+        self.calls = 0
+
+    def search(self, text: str):
+        self.calls += 1
+        return self._pattern.search(text)
+
+
+def _as_plain_rules(rules):
+    """Strip DenyRule metadata to force the unindexed plain-tuple path."""
+    return [(name, rx, why) for name, rx, why in rules]
+
+
+class DenyPrefilter(unittest.TestCase):
+    """Token prefilter index: exact equivalence with unindexed scan and O(1) clean-line scaling."""
+
+    def test_deny_rule_preserves_three_tuple_contract(self):
+        rules = deny_rules(["alpha_term", "pat.synthetic@corp.invalid"])
+        self.assertEqual(len(rules), 2)
+        for rule, expected_term in zip(
+            rules, ("alpha_term", "pat.synthetic@corp.invalid"), strict=True
+        ):
+            self.assertIsInstance(rule, tuple)
+            self.assertIsInstance(rule, DenyRule)
+            self.assertEqual(len(rule), 3)
+            name, rx, why = rule
+            self.assertEqual((rule[0], rule[1], rule[2]), (name, rx, why))
+            self.assertEqual(rule, (name, rx, why))
+            self.assertEqual(rule.term, expected_term)
+        combined = sorted(RULES + rules, key=lambda rule: rule[0] != HOUSEHOLD)
+        self.assertIsInstance(combined[0], DenyRule)
+        self.assertEqual(combined[0][0], HOUSEHOLD)
+
+    def test_compile_rules_is_idempotent_and_indexes_rarest_longest_token(self):
+        rules = deny_rules(["shared alpha", "shared beta_long", "shared gamma", "ab cdefg"])
+        compiled = compile_rules(rules)
+        self.assertIs(compile_rules(compiled), compiled)
+        self.assertEqual(len(compiled.steps), 1)
+        batch = compiled.steps[0]
+        self.assertNotIn("shared", batch.by_token)
+        self.assertEqual(set(batch.by_token), {"alpha", "beta_long", "gamma", "cdefg"})
+        self.assertEqual(batch.fallback, ())
+
+    def test_multi_token_and_punctuation_edge_terms_match_unindexed(self):
+        terms = [
+            "ada lovelace",
+            "/home/ada",  # leak-guard-allow: fixture
+            ".example.net",
+            "prefix.",
+            "742 Evergreen Terrace",  # personal-data-allow
+            "pat.synthetic@corp.invalid",
+        ]
+        rules = deny_rules(terms)
+        plain = _as_plain_rules(rules)
+        lines = "\n".join([
+            "met Ada Lovelace today",
+            "lovelace alone is fine",
+            "x=/home/ada/src",  # leak-guard-allow: fixture
+            "x=/home/adam/src",  # leak-guard-allow: fixture
+            "h1.example.net",
+            "h1.example.network",
+            "prefix.value",
+            "notprefix.value",
+            "ship to 742 evergreen terrace",  # personal-data-allow
+            "owner = pat.synthetic@corp.invalid",
+            "completely clean line",
+        ])
+        self.assertEqual(scan(lines, rules, label="t"), scan(lines, plain, label="t"))
+        self.assertEqual(len(scan(lines, rules, label="t")), 6)
+
+    def test_pure_punctuation_and_non_ascii_terms_use_fallback(self):
+        rules = deny_rules(["---", "@@", "caf\u00e9", "na\u00efve"])
+        compiled = compile_rules(rules)
+        self.assertFalse(compiled.has_indexed)
+        plain = _as_plain_rules(rules)
+        lines = "\n".join([
+            "header --- footer",
+            "mark @@ here",
+            "at the Caf\u00e9",
+            "very NA\u00cfVE approach",
+            "completely clean line",
+        ])
+        self.assertEqual(scan(lines, compiled, label="t"), scan(lines, plain, label="t"))
+        self.assertEqual(len(scan(lines, compiled, label="t")), 4)
+
+    def test_non_ascii_payload_falls_back_for_unicode_case_folding(self):
+        # U+212A (Kelvin sign) folds to ASCII 'k' under Python re.I.
+        rules = deny_rules(["k"])
+        plain = _as_plain_rules(rules)
+        payload = "temp 300 \u212a"
+        self.assertEqual(scan(payload, rules, label="t"), scan(payload, plain, label="t"))
+        self.assertEqual(len(scan(payload, rules, label="t")), 1)
+
+    def test_plain_tuples_and_rule_ordering_match_unindexed(self):
+        deny = deny_rules([
+            "pat.synthetic@corp.invalid",
+            "alpha_term",
+            "beta_term",
+            "---",
+        ])
+        ordered = sorted(RULES + deny, key=lambda rule: rule[0] != HOUSEHOLD)
+        interleaved = [
+            ("custom-a", deny_rule("alpha_term"), "custom rule a"),
+            deny[1],
+            ("custom-b", deny_rule("beta_term"), "custom rule b"),
+            deny[2],
+            deny[0],
+        ]
+        sample = "\n".join([
+            "pat.synthetic@corp.invalid at 10.1.2.3 with alpha_term and beta_term ---",  # leak-guard-allow: fixture
+            "alpha_term and beta_term on one line",
+            "pat.synthetic@corp.invalid  # personal-data-allow",
+            "10.1.2.3 alpha_term  # leak-guard-allow: fixture",
+        ])
+        for rule_set in (ordered, interleaved):
+            with self.subTest(count=len(rule_set)):
+                self.assertEqual(
+                    scan(sample, rule_set, label="t"),
+                    scan(sample, _as_plain_rules(rule_set), label="t"),
+                )
+
+    def test_scaling_clean_lines_skip_indexed_regex_searches(self):
+        terms = [f"synthetic_term_{i:04d}" for i in range(200)]
+        proxies = [_CountingPattern(deny_rule(t)) for t in terms]
+        rules = [
+            DenyRule("deny-list", proxy, "an explicitly denied term", term)
+            for term, proxy in zip(terms, proxies, strict=True)
+        ]
+        compiled = compile_rules(rules)
+
+        clean_text = "\n".join(f"ordinary clean line number {i} with tokens" for i in range(50))
+        self.assertEqual(scan(clean_text, compiled, label="t"), [])
+        self.assertEqual(sum(p.calls for p in proxies), 0)
+
+        hit_out = scan("line mentioning synthetic_term_0123 here", compiled, label="t")
+        self.assertEqual(len(hit_out), 1)
+        self.assertEqual(sum(p.calls for p in proxies), 1)
+        self.assertEqual(proxies[123].calls, 1)
+
+        for p in proxies:
+            p.calls = 0
+        self.assertEqual(scan("clean non-ascii caf\u00e9 line", compiled, label="t"), [])
+        self.assertEqual(sum(p.calls for p in proxies), 200)
+
+
+class CliHelpers(unittest.TestCase):
+    """Focused unit tests for private CLI parsing, rule loading, and input helpers."""
+
+    def test_parse_args_accepts_modes_and_rejects_missing_or_conflicting_modes(self):
+        args = _parse_args([
+            "--diff", "origin/main...HEAD",
+            "--allow-repo-ref", "o/alpha",
+            "--allow-repo-ref", "o/beta",
+            "--require-changes",
+            "--personal-data",
+            "--deny-list-ssm", "/some/param",
+        ])
+        self.assertEqual(args.diff, "origin/main...HEAD")
+        self.assertEqual(args.allow_repo_ref, ["o/alpha", "o/beta"])
+        self.assertTrue(args.require_changes)
+        self.assertTrue(args.personal_data)
+        self.assertEqual(args.deny_list_ssm, "/some/param")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as missing:
+                _parse_args([])
+            self.assertEqual(missing.exception.code, 2)
+            with self.assertRaises(SystemExit) as conflict:
+                _parse_args(["--staged", "--tree"])
+            self.assertEqual(conflict.exception.code, 2)
+
+    def test_load_rules_sorts_household_first_and_formats_coverage(self):
+        args = _parse_args(["--staged"])
+        loaded = _load_rules(args)
+        self.assertIsNotNone(loaded)
+        rules, coverage = loaded
+        self.assertIn("deny-list not configured", coverage)
+        self.assertGreater(len(rules), 0)
+
+        args_ssm = _parse_args(["--staged", "--deny-list-ssm", "/some/param"])
+        fake_deny = deny_rules(["alpha_term", "pat.synthetic@corp.invalid"])
+        with mock.patch("check_private_leaks.load_ssm_deny_list", return_value=fake_deny):
+            loaded_ssm = _load_rules(args_ssm)
+        self.assertIsNotNone(loaded_ssm)
+        ssm_rules, ssm_coverage = loaded_ssm
+        self.assertEqual(ssm_rules[0][0], HOUSEHOLD)
+        self.assertIn("2 deny-list terms, 1 household terms", ssm_coverage)
+
+    def test_load_rules_personal_data_fails_closed_when_no_household_terms(self):
+        args = _parse_args(["--staged", "--personal-data", "--deny-list-ssm", "/some/param"])
+        fake_deny = deny_rules(["alpha_term"])
+        err = io.StringIO()
+        with (
+            mock.patch("check_private_leaks.load_ssm_deny_list", return_value=fake_deny),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertIsNone(_load_rules(args))
+        self.assertIn("holds no household term", err.getvalue())
+
+    def test_load_input_text_preserves_raw_cr_and_fails_closed_on_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_path = Path(tmp) / "saved.diff"
+            diff_path.write_bytes(b"-deleted\rcontent\n+added\n")
+            args = _parse_args(["--diff-file", str(diff_path)])
+            loaded = _load_input_text(args)
+            self.assertEqual(loaded, ("-deleted\rcontent\n+added\n", str(diff_path)))
+
+            missing_args = _parse_args(["--text-file", str(Path(tmp) / "missing.txt")])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(_load_input_text(missing_args))
+            self.assertIn("FATAL: could not read", err.getvalue())
+
+    def test_run_text_or_diff_mode_exits_2_on_empty_require_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_path = Path(tmp) / "empty.diff"
+            empty_path.write_text("   \n", encoding="utf-8")
+            args = _parse_args(["--diff-file", str(empty_path), "--require-changes"])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = _run_text_or_diff_mode(args, RULES, "test coverage")
+            self.assertEqual(rc, 2)
+            self.assertIn("--require-changes was set but the diff is empty", err.getvalue())
 
 
 if __name__ == "__main__":

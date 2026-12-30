@@ -108,7 +108,7 @@ function scripts(yaml, key = "script") {
 }
 
 async function runStep(job, { issues = {}, comments = {}, env = {}, payload = {}, eventName = "schedule" }) {
-  const calls = { update: [], create: [], createComment: [], removeLabel: [], output: {} };
+  const calls = { update: [], create: [], createComment: [], updateComment: [], removeLabel: [], output: {} };
   const github = {
     rest: {
       issues: {
@@ -118,6 +118,7 @@ async function runStep(job, { issues = {}, comments = {}, env = {}, payload = {}
         update: async (a) => calls.update.push(a),
         create: async (a) => { calls.create.push(a); return { data: { number: 90, html_url: "https://github.com/o/r/issues/90" } }; },
         createComment: async (a) => calls.createComment.push(a),
+        updateComment: async (a) => calls.updateComment.push(a),
         removeLabel: async (a) => calls.removeLabel.push(a),
       },
     },
@@ -181,6 +182,22 @@ test("a proof recorded by a merged Refs pull request closes the ticket once it i
   assert.equal(c.update[1].state, "closed");
 });
 
+test("settle writes a passing proof into the living comment, and a failing one still posts its own", async () => {
+  const body = "## Acceptance criteria\n\n- [ ] Live box\n- [ ] Second box\n";
+  const pending = [{ text: "Live box", proof: "`dig +short example.com`" }, { text: "Second box", proof: "`dig +short example.org`" }];
+  const results = [
+    { issue: 7, text: "Live box", command: "dig +short example.com", exit: 0, output: "192.0.2.1\n" },
+    { issue: 7, text: "Second box", command: "dig +short example.org", exit: 9, output: "no answer" },
+  ];
+  const c = await runStep(SETTLE, { issues: { 7: ticket(body) }, comments: { 7: [{ id: 41, ...record(pending) }] }, env: { RESULTS: JSON.stringify(results) } });
+  assert.deepEqual(c.updateComment.map((u) => u.comment_id), [41]);
+  assert.match(c.updateComment[0].body, /exited 0 after deploy: 192\.0\.2\.1/);
+  assert.deepEqual(E.readPending([{ user: { login: BOT, type: "Bot" }, body: c.updateComment[0].body }], BOT).proofs, pending);
+  assert.equal(c.createComment.length, 1);
+  assert.match(c.createComment[0].body, /exited 9/);
+  assert.equal(c.removeLabel.length, 0, "the second proof is still due");
+});
+
 test("settle comments a failing proof once and leaves the ticket open", async () => {
   const results = [{ issue: 7, text: "Live box", command: "echo healthy", exit: 2, output: "down" }];
   const env = { RESULTS: JSON.stringify(results) };
@@ -229,7 +246,7 @@ test("a proof whose program is not on the runner says so", () => {
   const before = process.env.PATH;
   process.env.PATH = "/nonexistent";
   try {
-    const [r] = runProofs([{ issue: 1, text: "a", command: "gh issue view 3" }]);
+    const [r] = runProofs([{ issue: 1, text: "a", command: "gh pr checks 3" }]);
     assert.equal(r.exit, 127);
     assert.match(r.output, /gh is not installed on this runner/);
   } finally {
@@ -388,8 +405,8 @@ test("only read-only command shapes are recorded or run", () => {
   const ok = [
     "gh api repos/o/r/contents/x --jq .path",
     "gh api -X GET repos/o/r/issues",
-    "gh run list --workflow deploy.yml --limit 1",
-    "gh issue view 3 -R o/r --json state",
+    "gh pr checks 3 -R o/r",
+    "gh run view 3 -R o/r --exit-status",
     "curl -fsS --max-time 10 https://example.com/health",
     "dig +short example.com",
   ];
@@ -698,11 +715,11 @@ test("gh jq filter validation allows field access and refuses env/input primitiv
     "gh api repos/o/r -q .state",
     "gh api repos/o/r -q=.name",
     "gh api repos/o/r -q.path",
-    "gh issue view 1 --json title --jq .title",
-    "gh pr list --json number -q '.[].number'",
-    "gh run list --json status --jq '.[0].status'",
+    "gh issue view 1 --json title --jq '.title // error'",
+    "gh pr list --json number -q '.[0].number // error'",
+    "gh run list --json status --jq '.[0].status // error'",
     "gh release view v1 --json tagName -q .tagName",
-    "gh release list --json tagName --jq 'getpath([\"a\"])'",
+    "gh release list --json tagName --jq 'getpath([\"a\"]) // error'",
   ]) {
     assert.ok(E.commandShape(cmd).ok, cmd);
   }
@@ -754,4 +771,46 @@ test("gh jq filter validation allows field access and refuses env/input primitiv
   ]);
   assert.equal(grouped[0].exit, 126);
   assert.match(grouped[0].output, /refused: gh -q may not be grouped with other short flags/);
+});
+
+test("a read that ends well whatever it finds is no proof", () => {
+  // The exit status is the verdict. A box was ticked and its ticket closed by a
+  // plain read of that same ticket, though nothing was built.
+  for (const cmd of [
+    "gh issue view 7 -R o/r",
+    "gh issue view 7 -R o/r --comments",
+    "gh issue view 7 --json state --jq .state",
+    "gh issue view 7 --json title --jq '.title == \"error\"'",
+    "gh issue view 7 --json errors --jq .errors",
+    "gh issue list --label bug",
+    "gh pr view 7 --json state",
+    "gh pr list --state merged",
+    "gh run list --workflow deploy.yml --limit 1",
+    "gh release list",
+  ]) {
+    assert.match(E.commandShape(cmd).why || "", /ends well whatever it finds/, cmd);
+  }
+  for (const cmd of ["gh run view 7 -R o/r", "gh run view 7 --json conclusion --jq .conclusion"]) {
+    assert.match(E.commandShape(cmd).why || "", /--exit-status/, cmd);
+  }
+  for (const cmd of [
+    "gh issue view 7 --json state --jq 'if .state == \"CLOSED\" then .state else error(\"open\") end'",
+    "gh pr view 7 --json mergedAt -q '.mergedAt // error'",
+    "gh run list --workflow deploy.yml --limit 1 --json conclusion --jq '.[0] | select(.conclusion == \"success\") // error(\"red\")'",
+    "gh run view 7 -R o/r --exit-status",
+    "gh run view 7 --json conclusion --jq '.conclusion // error'",
+    "gh pr checks 7 -R o/r",
+    "gh release view v1",
+    "gh api repos/o/r/contents/x",
+  ]) {
+    assert.ok(E.commandShape(cmd).ok, cmd);
+  }
+});
+
+test("a plain read recorded before this rule does not run any more", () => {
+  const old = [{ text: "Live box", proof: "`gh issue view 7 -R o/r` once it is built" }];
+  assert.deepEqual(E.dueProofs(TICKET, old), []);
+  const r = E.applyEvidence(TICKET, [{ text: "Live box", ticked: false, evidence: "", proof: old[0].proof }], { allowProofs: true });
+  assert.deepEqual(r.pending, []);
+  assert.match(r.refused[0].why, /ends well whatever it finds/);
 });

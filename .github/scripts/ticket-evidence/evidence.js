@@ -12,7 +12,7 @@
 //   - [x] The parser keeps a box split over two lines
 //     Evidence: test_multiline_box passed (`node --test` -> `ok 4`)
 //   - [ ] The guard runs on the deployed runner
-//     Proof: `gh run list -R o/r --workflow guard.yml --limit 1`
+//     Proof: `gh run view 123 -R o/r --exit-status`
 //
 // A ticked quote with an `Evidence:` line ticks the ticket box whose text it
 // matches exactly (whitespace collapsed, case folded). An unticked quote with
@@ -315,7 +315,8 @@ function clip(text) {
 }
 
 /**
- * The one comment the workflow posts on a ticket.
+ * What one run says on a ticket; livingComment puts it into the ticket's one
+ * evidence comment.
  *
  * @param {{source: string, result: ReturnType<typeof applyEvidence>, decision: {close: boolean, why: string}, kind?: string, state?: string}} a
  *   source: one line naming where the evidence came from, with links; state:
@@ -420,6 +421,51 @@ function readPending(comments, login) {
   return { kind, proofs: [...byBox.values()] };
 }
 
+// GitHub refuses a comment above 65536 characters. Older parts go first.
+const COMMENT_MAX = 60000;
+const PART_BREAK = "\n\n---\n\n";
+
+/**
+ * Whether a run has something to tell the ticket: a box ticked, refused or
+ * waiting for a proof, or the ticket closed. A run that did none of these
+ * leaves no comment, because every new comment is a mail to the watchers.
+ */
+function hasNews(result, decision) {
+  return Boolean(result.ticked.length || result.refused.length || result.pending.length || decision.close);
+}
+
+/**
+ * Where an evidence comment goes: into the newest one the workflow identity
+ * wrote on this ticket, with the new part on top, or into a new comment. An
+ * edit sends no mail. The proofs the old comment recorded stay in the one
+ * record behind the marker, where readPending looks. Only the newest comment
+ * is taken, so a later record still replaces an earlier one.
+ *
+ * @param {Array<{id?: number, user?: {login?: string, type?: string}, body?: string}>} comments oldest first
+ * @param {string} login the workflow identity
+ * @param {string} text an evidenceComment
+ * @returns {{id: number|null, body: string}} id null: post a new comment
+ */
+function livingComment(comments, login, text) {
+  const own = (comments || []).filter((c) => c && c.user && c.user.login === login && c.user.type === "Bot"
+    && String(c.body || "").startsWith(`${MARKER}\n`));
+  const last = own[own.length - 1];
+  if (!last) return { id: null, body: text };
+  const me = (body) => ({ user: { login, type: "Bot" }, body });
+  const parts = (body) => body.replace(PENDING_RE, "").replace(MARKER, "").trim();
+  const { kind, proofs } = readPending([me(last.body), me(text)], login);
+  const block = pendingBlock(proofs, kind);
+  const head = `${block ? `${MARKER}\n${block}` : MARKER}\n\n`;
+  const kept = [parts(text)];
+  let size = head.length + kept[0].length;
+  for (const part of parts(last.body).split(PART_BREAK)) {
+    size += PART_BREAK.length + part.length;
+    if (size > COMMENT_MAX) break;
+    kept.push(part);
+  }
+  return { id: last.id, body: head + kept.join(PART_BREAK) };
+}
+
 /**
  * The runnable command of a `Proof:` field: the text of its first code span.
  * Prose (`Proof: read the realm ledger`) and `Proof: decree <id>` are not
@@ -453,6 +499,9 @@ const GH_FORMS = [
   ["api"], ["issue", "view"], ["issue", "list"], ["pr", "view"], ["pr", "list"], ["pr", "checks"],
   ["run", "list"], ["run", "view"], ["release", "view"], ["release", "list"],
 ];
+// Reads that exit 0 whatever they find. The exit status is the verdict of a
+// proof, so one of these proves nothing unless its jq filter can fail.
+const GH_ALWAYS_WELL = new Set(["issue view", "issue list", "pr view", "pr list", "run list", "release list"]);
 // gh api flags that send a body or change the method away from GET.
 const GH_API_WRITE = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
 // jq primitives that read subprocess environment variables or input streams.
@@ -564,6 +613,24 @@ function validateGhJqArgs(args) {
   return null;
 }
 
+/** True when a jq filter calls `error`, outside its string literals: gh then exits 1. */
+function filterCanFail(filters) {
+  return filters.some((f) => /(?<![.\w])error\b/.test(f.replace(/"(?:[^"\\]|\\.)*"/g, "")));
+}
+
+/** A proof must be able to fail; null when it can. */
+function validateGhVerdict(form, args) {
+  const name = form.join(" ");
+  if (filterCanFail(extractGhJqFilters(args).filters)) return null;
+  if (GH_ALWAYS_WELL.has(name)) {
+    return { ok: false, why: `gh ${name} ends well whatever it finds; give it a --jq filter that calls error when the box is not true` };
+  }
+  if (name === "run view" && !args.includes("--exit-status")) {
+    return { ok: false, why: "gh run view needs --exit-status, or a --jq filter that calls error" };
+  }
+  return null;
+}
+
 function validateGhCommand(argv, args) {
   const form = GH_FORMS.find((f) => f.every((w, i) => args[i] === w));
   if (!form) return { ok: false, why: "gh only as api, or issue, pr, run or release view and list" };
@@ -573,6 +640,8 @@ function validateGhCommand(argv, args) {
   }
   const jqErr = validateGhJqArgs(args);
   if (jqErr) return jqErr;
+  const verdictErr = validateGhVerdict(form, args);
+  if (verdictErr) return verdictErr;
   return { ok: true, argv };
 }
 
@@ -714,4 +783,6 @@ module.exports = {
   mayApply,
   closeDecision,
   evidenceComment,
+  hasNews,
+  livingComment,
 };

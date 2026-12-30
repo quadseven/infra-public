@@ -17,6 +17,10 @@ name: sync · public-repo docs
 # version; anything else is left alone, with a warning that says how to adopt
 # the marker.
 #
+# `variant: private` serves private repos: they get the work rules alone, cut
+# from the same AGENTS.md template from `## How work moves here` down, under
+# the heading in templates/private-repo/. A work-rule edit reaches both.
+#
 # The sync PR is pushed and opened with a GitHub App installation token, minted
 # in the job for the calling repo alone. GitHub starts no pull_request or push
 # workflow for a push or PR made with the job's own token, so a sync PR opened
@@ -62,6 +66,11 @@ on:
         required: false
         type: string
         default: "chore"
+      variant:
+        description: "public syncs both files from templates/public-repo. private syncs the work rules alone, cut from the same template."
+        required: false
+        type: string
+        default: "public"
     # Not `required: true`: GitHub would refuse to start the run, with no job
     # log. `Check sync App secrets` fails with the missing name instead.
     secrets:
@@ -93,7 +102,9 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: quadseven/infra-public
-          sparse-checkout: templates/public-repo
+          sparse-checkout: |
+            templates/public-repo
+            templates/private-repo
           sparse-checkout-cone-mode: false
           # Full history: the guard below needs every published version of each
           # template to tell a never-customized file from repo-specific content.
@@ -102,12 +113,31 @@ jobs:
 
       - name: Diff and stage update
         id: diff
+        env:
+          VARIANT: ${{ inputs.variant }}
         run: |
           set -euo pipefail
+          case "$VARIANT" in
+            public | private) ;;
+            *)
+              echo "::error::variant must be public or private, not '$VARIANT'"
+              exit 1
+              ;;
+          esac
           marker='<!-- repo-specific below -->'
           changed=false
           for f in AGENTS.md CLAUDE.md; do
-            canon="canonical/templates/public-repo/$f"
+            src="templates/$VARIANT-repo/$f"
+            canon="canonical/$src"
+            if [ "$VARIANT" = private ] && [ "$f" = AGENTS.md ]; then
+              # The same cut as render() in template_drift.py: the private
+              # heading, then the work rules without the public runners bullet.
+              {
+                cat "$canon"
+                sed -n '/^## How work moves here$/,$p' canonical/templates/public-repo/AGENTS.md | sed '/^- Runners: this repo is public/d'
+              } > private-agents.md
+              canon=private-agents.md
+            fi
             tgt="target/$f"
             if cmp -s "$canon" "$tgt" 2>/dev/null; then
               continue
@@ -142,8 +172,8 @@ jobs:
             # +0/-122 deletion). Blob ids are collected before grep so that
             # grep -q exiting early cannot fail the pipeline under pipefail.
             tgt_blob=$(git hash-object --no-filters "$tgt")
-            known=$(git -C canonical log --format=%H -- "templates/public-repo/${f}" \
-              | while read -r c; do git -C canonical rev-parse "${c}:templates/public-repo/${f}" 2>/dev/null || true; done)
+            known=$(git -C canonical log --format=%H -- "$src" \
+              | while read -r c; do git -C canonical rev-parse "${c}:${src}" 2>/dev/null || true; done)
             if grep -qx "$tgt_blob" <<<"$known"; then
               cp "$canon" "$tgt"
               changed=true
@@ -206,6 +236,7 @@ jobs:
         working-directory: target
         env:
           BRANCH: ${{ inputs.branch }}
+          VARIANT: ${{ inputs.variant }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -235,9 +266,9 @@ jobs:
 
           ## Acceptance criteria
 
-          - [ ] AGENTS.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
-          - [ ] CLAUDE.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
-          - [ ] Nothing from a marker line down, and no other file in this repo, is touched
+          - AGENTS.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
+          - CLAUDE.md above the marker line matches quadseven/infra-public's canonical copy byte-for-byte
+          - Nothing from a marker line down, and no other file in this repo, is touched
 
           ## Out of scope
 
@@ -248,6 +279,11 @@ jobs:
 
           Size: XS
           EOF
+          if [ "${VARIANT:-public}" = private ]; then
+            why="This repo's AGENTS.md/CLAUDE.md have drifted from the shared work rules at quadseven/infra-public. Every private repo carries the same text, cut from one template, rather than a hand-kept copy."
+            awk -v why="$why" '/^This repo.s AGENTS.md\/CLAUDE.md have drifted/ { print why; next } { print }' ../pr-body.txt > ../pr-body.private
+            mv ../pr-body.private ../pr-body.txt
+          fi
           cat ../pr-title.txt ../pr-body.txt > ../pr-text.txt
 
       - name: Scan sync diff and PR text

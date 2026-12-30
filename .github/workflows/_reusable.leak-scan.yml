@@ -156,12 +156,17 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: "pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch), all hits redacted; for a scheduled sweep."
+        description: "pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch); for a scheduled sweep."
         required: false
         type: string
         default: "pr"
       allowed-repo-refs:
         description: "Comma-separated repos whose issue refs are fine. An `<owner>/<name>` entry exempts `<owner>/<name>#123` and `<name>#123`; a bare `<name>` exempts only `<name>#123`. The calling repo is always allowed in both forms and need not be listed. Everything else in that shape is treated as possibly naming a private repo."
+        required: false
+        type: string
+        default: ""
+      example-addresses-file:
+        description: "Path, in the calling repo, of its list of made-up private addresses, one a line, each named in full (`#` starts a comment; a range or a pattern fails the check). They are no findings. In a pull request the list is read from the base commit, so a change cannot allow its own address: a new entry carries the line marker until it is merged. An issue's text is scanned without the list. Empty = no list."
         required: false
         type: string
         default: ""
@@ -480,13 +485,10 @@ jobs:
           EXTRA_REFS: ${{ inputs.allowed-repo-refs }}
           DENY_PARAM: ${{ steps.deny.outputs.param }}
           PERSONAL_DATA: ${{ inputs.personal-data }}
-          # Attacker-controlled text, for whichever event fired - exactly one
-          # of the two pairs below is populated by GitHub. Written to a file
-          # below and never interpolated into a command.
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
+          EXAMPLES_FILE: ${{ inputs.example-addresses-file }}
+          # The title and body are NOT values here: the runner prints a step's
+          # env into the log, which is public and outlives an edit of the
+          # text. The step reads them from the event file instead.
         run: |
           set -euo pipefail
 
@@ -509,8 +511,59 @@ jobs:
             args+=(--personal-data)
           fi
 
+          # The list comes from a commit, never from the files of a pull
+          # request: read from its head, a change could add a real address and
+          # allow it in one go. A pull request that brings the first list finds
+          # none on its base, and nothing is allowed.
+          if [ -n "$EXAMPLES_FILE" ]; then
+            blob() { git -C _repo rev-parse --verify --quiet "$1:$EXAMPLES_FILE" || true; }
+            # Is the list at commit $1 one the scanner can read? Its copy is
+            # left for the scan; the scanner names a bad line by number only.
+            usable() {
+              git -C _repo show "$1:$EXAMPLES_FILE" > "$RUNNER_TEMP/example-addresses.txt"
+              : > "$RUNNER_TEMP/empty.txt"
+              python3 "$SCANNER" --text-file "$RUNNER_TEMP/empty.txt" \
+                --example-addresses "$RUNNER_TEMP/example-addresses.txt" > /dev/null
+            }
+            refuse() {
+              echo "::error::example-addresses-file '$EXAMPLES_FILE' $1 Failing closed."
+              echo "worst=2" >> "$GITHUB_OUTPUT"
+              exit 0
+            }
+            if [ "$MODE" = "full-tree" ]; then
+              [ -n "$(blob HEAD)" ] || refuse "is not in this commit."
+              args+=(--example-addresses "$RUNNER_TEMP/example-addresses.txt")
+              usable HEAD || refuse "is not usable."
+            elif [ "$EVENT" = "pull_request" ]; then
+              # The head's list is judged for its form alone, and only when this
+              # change touched it: a bad list is stopped on its way in, and a
+              # branch that merely carries an old copy is not blamed for it.
+              fork="$(git -C _repo merge-base "$BASE_SHA" "$HEAD_SHA" || true)"
+              at_fork=""
+              [ -z "$fork" ] || at_fork="$(blob "$fork")"
+              at_head="$(blob "$HEAD_SHA")"
+              if [ -z "$at_head" ]; then
+                [ -z "$at_fork" ] || refuse "is removed by this change while the caller still names it."
+                [ -n "$(blob "$BASE_SHA")" ] || refuse "is neither on the base commit nor in this change; if the default branch has it by now, join that branch."
+              elif [ "$at_head" != "$at_fork" ]; then
+                usable "$HEAD_SHA" || refuse "is not usable as this change leaves it."
+              fi
+              # A bad list on the base allows nothing, which is the stricter
+              # side, and lets the change that mends it pass.
+              if [ -z "$(blob "$BASE_SHA")" ]; then
+                echo "::notice::example-addresses-file '$EXAMPLES_FILE' is not on the base commit yet, so no address is allowed by it."
+              elif usable "$BASE_SHA"; then
+                args+=(--example-addresses "$RUNNER_TEMP/example-addresses.txt")
+              else
+                echo "::warning::example-addresses-file '$EXAMPLES_FILE' on the base commit is not usable, so no address is allowed by it until it is mended."
+              fi
+            else
+              echo "example addresses: not used for this event"
+            fi
+          fi
+
           if [ "$MODE" = "full-tree" ]; then
-            # Every tracked file and path; hits redacted by the scanner.
+            # Every tracked file and path.
             # Exit 2 (nothing listed, unreadable file) stays 2.
             rc_tree=0
             echo "--- full tree ---"
@@ -535,7 +588,16 @@ jobs:
             ( cd _repo && python3 "$SCANNER" "${diff_args[@]}" "${args[@]}" ) || rc_diff=$?
           fi
 
-          printf '%s\n%s\n' "${PR_TITLE}${ISSUE_TITLE}" "${PR_BODY}${ISSUE_BODY}" > "$RUNNER_TEMP/text.md"
+          # The title is line 1 and the body follows. A pull request or an issue
+          # always has a title, so an event without one is a failure to read,
+          # and jq's own message, which can quote its input, is not shown.
+          if ! jq -er '(.pull_request // .issue)
+              | if (.title | type) == "string" then .title, (.body // "") else error end' \
+              "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/text.md" 2> /dev/null; then
+            echo "::error::the title and body could not be read from the event file. Failing closed."
+            echo "worst=2" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           rc_text=0
           echo "--- title and body ---"
@@ -598,12 +660,12 @@ jobs:
             exit 0
           fi
 
-          # Scanner lines look like "  <file>:<line>  [<rule>] <match> - <why>".
+          # Scanner lines look like "  <file>:<line>  [<rule>] - <why>".
           # text.md is the title on line 1 and the body after it. Only the
           # line and rule reach the comment, never the match: a comment is
           # mailed to every subscriber and keeps its edit history, so quoting
           # the match would spread the very text the filer is about to remove.
-          # The match stays in the run log.
+          # The run log does not hold the match either.
           findings=""
           re='^  [^ ]+:([0-9]+)  \[([A-Za-z0-9_-]+)\] '
           while IFS= read -r line; do
@@ -620,7 +682,7 @@ jobs:
           # shellcheck disable=SC2016  # single-quoted on purpose: the backticks are literal markdown, nothing here should expand
           intro=':warning: **Leak scan found a possible private-infrastructure identifier in the title or body of this issue.**'
           # shellcheck disable=SC2016  # as above
-          advice='This repo is public - see `templates/public-repo/AGENTS.md`. The matched text is in the run log linked below. Edit the issue to describe each one generically (by role, not by hostname/repo-name/person), or mark a deliberate, reviewed exception with `leak-guard-allow` on that line. Editing the issue re-runs this check; this comment updates in place and goes away once the issue scans clean.'
+          advice='This repo is public - see `templates/public-repo/AGENTS.md`. Each line and the rule it breaks are listed above. Edit the issue to describe each one generically (by role, not by hostname/repo-name/person), or mark a deliberate, reviewed exception with `leak-guard-allow` on that line. Editing the issue re-runs this check; this comment updates in place and goes away once the issue scans clean.'
           msg="${marker}
           ${intro}
 

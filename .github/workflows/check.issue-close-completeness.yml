@@ -1,21 +1,23 @@
 name: _reusable · issue-close completeness guard
 
-# Reopens an issue closed as COMPLETED while it still has unchecked
-# acceptance/test checkboxes — so issues can't be marked done with open items.
-# An issue with NO checkbox criteria at all is not a pass either:
+# Reopens an issue closed while one of its checkboxes is unchecked, whatever
+# the reason of the close: "not planned" and "duplicate" are no exceptions, and
+# neither is a label or a heading such as Out of scope. Two closes stand. One is
+# that by the repository owner's own hand, because the owner alone decides which
+# ticket is dead. A merge or an app is not that, and a close that cannot be read is
+# reopened. The other is a ticket folded into one other open ticket that holds each
+# of its open boxes word for word (folded.js): then no box is lost.
+# An issue closed as COMPLETED with NO checkbox criteria is not a pass either:
 # the guard examined nothing, so it labels the issue closed-unverified (a
 # label, not a comment: comments email the owner) and does not reopen (an issue without checkboxes is legitimate
 # to have). Three states: open items -> reopen, all checked -> stands,
 # no criteria -> closed-unverified label. A reopen posts one marker note; a
 # later reopen of the same issue edits it instead of adding another.
-# Escape hatches: close as "not planned" (state_reason=not_planned), or add a
-# `force-close`/`wontfix` label. Exempt sections (Out of scope / Blocked by /
-# Reverse-if-wrong / Candidate / Further notes) are NOT counted.
+# With another reason, or a `force-close`/`wontfix` label, it gets no label.
 #
 # The checklist parser lives in .github/scripts/close-completeness/parse.js
 # (infra-public#52/#53) — a pure, unit-tested `findUncheckedItems(body)`
-# module. This step is a thin adapter: escape-hatch checks, require() the
-# module, then the GitHub I/O (reopen + comment). See parse.test.js for the
+# module. This step is a thin adapter: require() the module, then the GitHub I/O (reopen + comment). See parse.test.js for the
 # documented bug classes (2026-07-12, 2026-07-13 Qodo review, #47) this
 # guard has already regressed on in production, plus #58 (a known,
 # not-yet-fixed bug: consecutive unchecked bullets with no blank line
@@ -63,26 +65,24 @@ jobs:
         with:
           script: |
             const path = require("path");
-            const { classify, reopenNote, findReopenNote, reopenCount } = require(
-              path.join(process.env.GITHUB_WORKSPACE, "_close-completeness-guard-src",
-                ".github", "scripts", "close-completeness", "parse.js")
-            );
+            const scripts = path.join(process.env.GITHUB_WORKSPACE, "_close-completeness-guard-src",
+              ".github", "scripts", "close-completeness");
+            const { classify, reopenNote, findReopenNote, reopenCount } = require(path.join(scripts, "parse.js"));
+            const { notFolded } = require(path.join(scripts, "folded.js"));
 
             const issue = context.payload.issue;
-            if (issue.state_reason && issue.state_reason !== "completed") {
-              core.info(`closed as ${issue.state_reason} — allowed`);
-              return;
-            }
-            const labels = (issue.labels || []).map(l => (l.name || "").toLowerCase());
-            if (labels.includes("force-close") || labels.includes("wontfix")) {
-              core.info("force-close/wontfix label present — allowed");
-              return;
-            }
-
             const { state, unchecked: uncheckedItems } = classify(issue.body || "");
 
             if (state === "all-checked") {
               core.info("every acceptance/test item is checked — close stands");
+              return;
+            }
+
+            const labels = (issue.labels || []).map(l => (l.name || "").toLowerCase());
+            const declined = (issue.state_reason && issue.state_reason !== "completed")
+              || labels.includes("force-close") || labels.includes("wontfix");
+            if (state === "no-criteria" && declined) {
+              core.info("closed without a claim that it was done, and no box is open — close stands");
               return;
             }
 
@@ -103,6 +103,56 @@ jobs:
               return;
             }
 
+            const { sender, repository } = context.payload;
+            const owner = repository && repository.owner;
+            const byOwner = Boolean(sender && owner && sender.type === "User" && owner.type === "User"
+              && sender.login === owner.login);
+            if (byOwner) {
+              // A merge that closes the issue has the same sender, but names its pull request or commit.
+              try {
+                const answer = await github.graphql(
+                  `query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) { issue(number: $number) {
+                      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { closer { __typename } } } }
+                    } }
+                  }`,
+                  { owner: context.repo.owner, repo: context.repo.repo, number: issue.number },
+                );
+                const [event] = answer.repository.issue.timelineItems.nodes;
+                if (event && event.closer === null) {
+                  core.info(`closed by the repository owner's own hand with ${uncheckedItems.length} open item(s) — close stands`);
+                  return;
+                }
+              } catch (error) {
+                core.warning(`cannot read how #${issue.number} was closed: ${error.message}`);
+              }
+            }
+
+            // Folded into another open ticket that holds every open box: the close stands.
+            const listComments = () => github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: issue.number, per_page: 100,
+            });
+            let comments = null;
+            let why = "its comments could not be read";
+            try {
+              comments = await listComments();
+              const said = comments.filter((c) => sender && c.user && c.user.login === sender.login).at(-1);
+              why = await notFolded({
+                owner: context.repo.owner, repo: context.repo.repo, number: issue.number,
+                body: issue.body, counted: uncheckedItems.length,
+                comment: said ? said.body : "", reason: issue.state_reason,
+                read: async (owner, repo, number) =>
+                  (await github.rest.issues.get({ owner, repo, issue_number: number })).data,
+              });
+            } catch (error) {
+              core.warning(`cannot read whether #${issue.number} was folded: ${error.message}`);
+            }
+            if (why === null) {
+              core.info(`folded into another open ticket that holds all ${uncheckedItems.length} open item(s): close stands`);
+              return;
+            }
+
             await github.rest.issues.update({
               owner: context.repo.owner, repo: context.repo.repo,
               issue_number: issue.number, state: "open",
@@ -111,12 +161,8 @@ jobs:
             // One reopen note per issue: a repeat reopen edits the guard's
             // earlier note in place, so a close loop does not stack comments.
             // Only a note the guard wrote, with the marker first, counts.
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: issue.number, per_page: 100,
-            });
-            const prior = findReopenNote(comments);
-            const body = reopenNote(uncheckedItems, reopenCount(prior) + 1);
+            const prior = findReopenNote(comments || await listComments());
+            const body = reopenNote(uncheckedItems, reopenCount(prior) + 1, why);
             if (prior) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner, repo: context.repo.repo,

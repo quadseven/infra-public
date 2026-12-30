@@ -71,8 +71,8 @@ COMMENT_STEP = "9."
 BOT = "github-actions[bot]"
 FINDING_OUTPUT = """BLOCKED: private infrastructure identifiers found (9 shape patterns)
 
-  {path}:1  [private-issue-ref] 'other-repo#N' - a cross-repo issue reference (may name a private repo)
-  {path}:4  [deny-list] <redacted, 6 chars> - a deny-listed term
+  {path}:1  [private-issue-ref] - a cross-repo issue reference (may name a private repo)
+  {path}:4  [deny-list] - a deny-listed term
 
 This repo is PUBLIC.
 """
@@ -217,6 +217,81 @@ def git(cwd: Path, *args: str) -> str:
 FETCH_STEP = "7b."
 
 
+def event_file(folder: Path, kind: str, title: str, body: str | None) -> str:
+    """The event file as the runner writes it: a body left empty is null."""
+    path = folder / "event.json"
+    path.write_text(json.dumps({"action": "edited", kind: {"number": 7, "title": title, "body": body}}))
+    return str(path)
+
+
+class TextStaysOutOfTheLog(unittest.TestCase):
+    """The runner prints a step's `env` and output into a public log, which
+    outlives an edit of the text. So no step takes the text as a value, and the
+    scan step prints places, rules and the rule sets that ran."""
+
+    TEXT = re.compile(r"github\.event\.(?:issue|pull_request|comment|review)\.(?:title|body)|github\.event\s*}}"
+                      r"|toJSON\(\s*github")
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="leak-scan-quiet-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def scan(self, kind: str, title: str, body: str | None, event: str = "", deny: str = "") -> tuple[str, str]:
+        _, script = step("8.")
+        out = self.tmp / "out.txt"
+        out.write_text("")
+        done = subprocess.run(
+            [shutil.which("bash") or "bash", "-e", "-c", script], cwd=self.tmp,
+            env={"PATH": f"{self.tmp}:" + os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.tmp), "MODE": "pr",
+                 "EVENT": "issues", "SCANNER": str(SCANNER), "OWN_REPO": "owner/public-repo", "EXTRA_REFS": "", "EXAMPLES_FILE": "",
+                 "DENY_PARAM": deny, "PERSONAL_DATA": "false", "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(self.tmp),
+                 "GITHUB_EVENT_PATH": event or event_file(self.tmp, kind, title, body)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        worst = dict(line.split("=", 1) for line in out.read_text().splitlines()).get("worst", "")
+        return worst, done.stdout + done.stderr
+
+    def test_no_step_takes_the_text_as_a_value(self):
+        for name in (WORKFLOW, WORKFLOW.with_name("self-leak-scan.yml")):
+            for line in name.read_text().splitlines():
+                if not line.lstrip().startswith("#"):
+                    self.assertNotRegex(line, self.TEXT)
+
+    def test_the_own_caller_shows_no_title_as_its_run_name(self):
+        self.assertRegex(WORKFLOW.with_name("self-leak-scan.yml").read_text(), r"(?m)^run-name: [\w -]+$")
+
+    def test_the_log_names_the_place_and_the_rule_and_holds_no_text(self):
+        # Built at run time so this file's own diff carries no hostname.
+        name = "srv" + "-box-01"
+        for kind in ("issue", "pull_request"):
+            worst, log = self.scan(kind, f"about {name}", f"a quiet word\r\n\r\nsee {name}")
+            self.assertEqual(worst, "1", log)
+            self.assertIn("text.md:1  [server-hostname]", log)
+            self.assertIn("text.md:4  [server-hostname]", log)
+            self.assertNotIn(name, log)
+            self.assertNotIn("quiet word", log)
+
+    def test_the_log_states_the_rule_sets_that_ran(self):
+        _, log = self.scan("issue", "a title", "a body")
+        self.assertRegex(log, r"\d+ shape patterns, deny-list not configured")
+        aws = self.tmp / "aws"
+        aws.write_text("#!/bin/sh\necho zyxwv\n")
+        aws.chmod(0o755)
+        worst, log = self.scan("issue", "a title", "by zyxwv", deny="/some/param")
+        self.assertEqual(worst, "1", log)
+        self.assertRegex(log, r"\d+ shape patterns, 1 deny-list terms")
+        self.assertNotIn("zyxwv", log)
+
+    def test_an_empty_body_is_scanned_as_empty(self):
+        self.assertEqual(self.scan("issue", "a title", None)[0], "0")
+
+    def test_an_event_without_a_text_is_not_clean(self):
+        empty = self.tmp / "none.json"
+        for text in ("{}", "", "not json"):
+            empty.write_text(text)
+            self.assertNotEqual(self.scan("", "", "", event=str(empty))[0], "0", text)
+
+
 class SquashMergedPrDiff(unittest.TestCase):
     """An edit to a PR after a squash merge and source-branch deletion
     (a consumer hit exit 128 here). The squash commit is new, so the old head is
@@ -275,8 +350,8 @@ class SquashMergedPrDiff(unittest.TestCase):
         out.write_text("")
         done = self.run_script(
             "8.", MODE="pr", EVENT="pull_request", SCANNER=str(SCANNER), BASE_SHA=base, HEAD_SHA=head,
-            CHANGED_FILES="1", OWN_REPO="owner/public-repo", EXTRA_REFS="", DENY_PARAM="", PERSONAL_DATA="false",
-            PR_TITLE="A title", PR_BODY="A body", ISSUE_TITLE="", ISSUE_BODY="",
+            CHANGED_FILES="1", OWN_REPO="owner/public-repo", EXTRA_REFS="", DENY_PARAM="", PERSONAL_DATA="false", EXAMPLES_FILE="",
+            GITHUB_EVENT_PATH=event_file(self.tmp, "pull_request", "A title", "A body"),
             GITHUB_OUTPUT=str(out), RUNNER_TEMP=str(self.tmp),
         )
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -354,8 +429,9 @@ class PersonalDataInput(unittest.TestCase):
         done = self.run_script(
             "8.", MODE=mode, EVENT=event, SCANNER=str(self.scanner), SCANNER_LOG=str(self.log),
             BASE_SHA="a" * 40, HEAD_SHA="b" * 40, CHANGED_FILES="1", OWN_REPO="owner/private-repo",
-            EXTRA_REFS="", DENY_PARAM="/some/param", PERSONAL_DATA=personal,
-            PR_TITLE="A title", PR_BODY="A body", ISSUE_TITLE="", ISSUE_BODY="",
+            EXTRA_REFS="", DENY_PARAM="/some/param", PERSONAL_DATA=personal, EXAMPLES_FILE="",
+            GITHUB_EVENT_PATH=event_file(
+                self.tmp, "issue" if event == "issues" else "pull_request", "A title", "A body"),
             GITHUB_OUTPUT=str(out), RUNNER_TEMP=str(self.tmp),
         )
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -491,6 +567,115 @@ class AwsCliInstall(unittest.TestCase):
         res = self.run_step(FAKE_ARCH="riscv64")
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse((self.tmp / "curl.log").exists())
+
+
+class ExampleAddressList(unittest.TestCase):
+    """Step 8 takes the list of made-up addresses from a commit no pull request
+    can write to, so a change cannot add a real address and allow it."""
+
+    LIST = "leak-examples.txt"
+    LISTED = "10.1.2." + "3"
+    OTHER = "10.1.2." + "4"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="leak-scan-examples-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo = self.tmp / "_repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "--quiet", "-b", "main")
+
+    def commit(self, **files: str) -> str:
+        for name, text in files.items():
+            (self.repo / name.replace("_", "-").replace("-txt", ".txt")).write_text(text + "\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "--quiet", "--allow-empty", "-m", "a change")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def scan(self, base: str = "", head: str = "", mode: str = "pr", event: str = "pull_request",
+             listed: str = LIST, text: str = "A body") -> tuple[str, str]:
+        out = self.tmp / "out.txt"
+        out.write_text("")
+        _, script = step("8.")
+        kind = "issue" if event == "issues" else "pull_request"
+        done = subprocess.run(
+            [shutil.which("bash") or "bash", "-e", "-c", script], cwd=self.tmp,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.tmp),
+                 "MODE": mode, "EVENT": event, "SCANNER": str(SCANNER), "BASE_SHA": base, "HEAD_SHA": head,
+                 "CHANGED_FILES": "1", "OWN_REPO": "owner/public-repo", "EXTRA_REFS": "", "DENY_PARAM": "",
+                 "PERSONAL_DATA": "false", "EXAMPLES_FILE": listed, "RUNNER_TEMP": str(self.tmp),
+                 "GITHUB_EVENT_PATH": event_file(self.tmp, kind, "A title", text),
+                 "GITHUB_OUTPUT": str(out)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        worst = dict(line.split("=", 1) for line in out.read_text().splitlines())["worst"]
+        return worst, done.stdout + done.stderr
+
+    def test_an_address_the_base_lists_is_allowed_and_its_neighbour_is_not(self):
+        base = self.commit(leak_examples_txt=self.LISTED)
+        self.assertEqual(self.scan(base, self.commit(a_txt=self.LISTED), text=f"see {self.LISTED}")[0], "0")
+        self.assertEqual(self.scan(base, self.commit(b_txt=self.OTHER))[0], "1")
+
+    def test_a_pull_request_cannot_allow_its_own_address(self):
+        base = self.commit(leak_examples_txt=self.LISTED)
+        head = self.commit(leak_examples_txt=f"{self.LISTED}\n{self.OTHER}", a_txt=self.OTHER)
+        self.assertEqual(self.scan(base, head)[0], "1")
+
+    def test_a_pull_request_that_brings_the_first_list_is_scanned_without_it(self):
+        base = self.commit(a_txt="nothing")
+        worst, log = self.scan(base, self.commit(leak_examples_txt=self.LISTED))
+        self.assertEqual(worst, "1", log)
+        self.assertIn("not on the base commit yet", log)
+
+    def test_the_full_tree_uses_the_list_of_its_own_commit(self):
+        self.commit(leak_examples_txt=self.LISTED, a_txt=self.LISTED)
+        self.assertEqual(self.scan(mode="full-tree", event="schedule")[0], "0")
+        self.commit(a_txt=self.OTHER)
+        self.assertEqual(self.scan(mode="full-tree", event="schedule")[0], "1")
+
+    def test_a_full_tree_without_the_named_list_fails_closed(self):
+        self.commit(a_txt="nothing")
+        self.assertEqual(self.scan(mode="full-tree", event="schedule")[0], "2")
+
+    def test_a_broken_list_is_refused_in_the_change_that_brings_it(self):
+        for before in ({"a_txt": "nothing"}, {"leak_examples_txt": self.LISTED}):
+            base = self.commit(**before)
+            worst, log = self.scan(base, self.commit(leak_examples_txt="10.1.2.*"))
+            self.assertEqual(worst, "2", log)
+            self.assertIn("line 1", log)
+            self.assertNotIn("10.1.2.*", log)
+
+    def test_a_broken_list_on_the_base_allows_nothing_and_can_be_mended(self):
+        base = self.commit(leak_examples_txt=f"{self.LISTED}\n10.1.2.*")
+        worst, log = self.scan(base, self.commit(leak_examples_txt="# none"))
+        self.assertEqual(worst, "0", log)
+        self.assertIn("::warning::", log)
+        git(self.repo, "checkout", "--quiet", "-B", "other", base)
+        self.assertEqual(self.scan(base, self.commit(a_txt="nothing"))[0], "0")
+        self.assertEqual(self.scan(base, self.commit(a_txt=self.LISTED))[0], "1")
+
+    def test_a_full_tree_with_a_broken_list_fails_closed(self):
+        self.commit(leak_examples_txt="10.1.2.*")
+        self.assertEqual(self.scan(mode="full-tree", event="schedule")[0], "2")
+
+    def test_a_change_that_removes_the_named_list_is_refused(self):
+        base = self.commit(leak_examples_txt=self.LISTED)
+        git(self.repo, "rm", "--quiet", self.LIST)
+        self.assertEqual(self.scan(base, self.commit(a_txt="nothing"))[0], "2")
+
+    def test_a_caller_that_names_no_existing_list_is_refused(self):
+        base = self.commit(a_txt="nothing")
+        self.assertEqual(self.scan(base, self.commit(b_txt="nothing"))[0], "2")
+
+    def test_an_older_branch_without_the_list_is_not_blamed(self):
+        fork = self.commit(a_txt="nothing")
+        base = self.commit(leak_examples_txt=self.LISTED)
+        git(self.repo, "checkout", "--quiet", "-b", "older", fork)
+        self.assertEqual(self.scan(base, self.commit(b_txt="nothing"))[0], "0")
+
+    def test_an_issue_is_scanned_without_the_list(self):
+        self.commit(leak_examples_txt=self.LISTED)
+        self.assertEqual(self.scan(event="issues", text=f"see {self.LISTED}")[0], "1")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ jobs:
       script-ref: <commit-sha>
 ```
 
-Keep the shared block above the marker in both files. Repo-specific outline headings are warnings. If present, `GEMINI.md` is a single `@AGENTS.md` pointer.
+Keep the shared block above the marker in both files. Repo-specific outline headings are required. If present, `GEMINI.md` is a single `@AGENTS.md` pointer. A private repo passes `variant: private` here and to `sync.public-repo-docs.yml`, and carries the work rules alone.
 
 | Workflow | Run on PRs by | Tested by |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Keep the shared block above the marker in both files. Repo-specific outline head
 | [`_reusable.leak-scan.yml`](#reusableleak-scanyml) | `self-leak-scan.yml` | `leak_scan_steps_test.py` |
 | [`_reusable.size-ratchet.yml`](#reusablesize-ratchetyml) | - | `size_ratchet_test.py` |
 | [`_reusable.smoke-test.yml`](#reusablesmoke-testyml) | `canary.smoke-test.yml` | - |
-| [`_reusable.template-drift.yml`](#reusabletemplate-driftyml) | `self-template-drift.yml` | `template_drift_test.py` |
+| [`_reusable.template-drift.yml`](#reusabletemplate-driftyml) | `self-template-drift.yml` | `sync_docs_steps_test.py`, `template_drift_test.py` |
 | [`_reusable.upstream-drift-check.yml`](#reusableupstream-drift-checkyml) | `canary.upstream-drift-check.yml` | `workflow_hygiene_test.py` |
 | [`build.container-multiarch.yml`](#buildcontainer-multiarchyml) | `canary.ship-python.yml` | - |
 | [`build.container.yml`](#buildcontaineryml) | `canary.build-container.yml` | - |
@@ -131,8 +131,9 @@ Run on PRs by: `self-leak-scan.yml`. Tested by: `.github/scripts/leak_scan_steps
 
 | Name | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `mode` | string | no | `pr` | pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch), all hits redacted; for a scheduled sweep. |
+| `mode` | string | no | `pr` | pr (default) = scan the PR diff and the PR/issue title+body, on pull_request or issues events. full-tree = scan every tracked file and path of the checked-out ref (the default branch on schedule/workflow_dispatch); for a scheduled sweep. |
 | `allowed-repo-refs` | string | no | ` ` | Comma-separated repos whose issue refs are fine. An `<owner>/<name>` entry exempts `<owner>/<name>#123` and `<name>#123`; a bare `<name>` exempts only `<name>#123`. The calling repo is always allowed in both forms and need not be listed. Everything else in that shape is treated as possibly naming a private repo. |
+| `example-addresses-file` | string | no | ` ` | Path, in the calling repo, of its list of made-up private addresses, one a line, each named in full (`#` starts a comment; a range or a pattern fails the check). They are no findings. In a pull request the list is read from the base commit, so a change cannot allow its own address: a new entry carries the line marker until it is merged. An issue's text is scanned without the list. Empty = no list. |
 | `deny-list-ssm-param` | string | no | ` ` | SSM parameter holding terms with no generic shape (products, projects, people), ONE TERM PER LINE (a full name is one term; blank lines and # comments are ignored). A hit on a deny-list term is redacted in the log, never echoed. Empty = generic shapes only. When set, the aws-role-arn secret is REQUIRED and an unreadable parameter, or one with no active term, fails the check. |
 | `use-shared-deny-list` | boolean | no | `false` | true = read the fleet's shared deny-list parameter, whose path lives in this workflow (SHARED_DENY_LIST_PARAM), so the caller names no path. Same requirements and fail-closed behavior as deny-list-ssm-param. Mutually exclusive with deny-list-ssm-param. |
 | `personal-data` | boolean | no | `false` | true = scan for personal data only (mail and street shapes, household deny-list terms), for a private repo whose own hosts and names are legal. Passed to every scan, full-tree included. Requires use-shared-deny-list or deny-list-ssm-param, or the check fails. |
@@ -188,13 +189,14 @@ Run on PRs by: `canary.smoke-test.yml`. Tested by: nothing in this repository.
 
 _reusable - shared documentation check. Source: [`.github/workflows/_reusable.template-drift.yml`](../.github/workflows/_reusable.template-drift.yml).
 
-Run on PRs by: `self-template-drift.yml`. Tested by: `.github/scripts/template_drift_test.py`.
+Run on PRs by: `self-template-drift.yml`. Tested by: `.github/scripts/sync_docs_steps_test.py`, `.github/scripts/template_drift_test.py`.
 
 ### Inputs
 
 | Name | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `script-ref` | string | yes |  | Full commit SHA of the canonical templates and check script. Use the same SHA as the workflow pin. |
+| `variant` | string | no | `public` | public checks both files against templates/public-repo. private checks the work rules alone, cut from the same template. |
 | `runner` | string | no | `ubuntu-latest` | Runner label. Requires python3. |
 | `timeout-minutes` | number | no | `5` | Job timeout. |
 
@@ -481,6 +483,7 @@ Run on PRs by: nothing in this repository. Tested by: `.github/scripts/sync_docs
 | `runner` | string | no | `ubuntu-latest` | Runner label/pool (caller picks per tier policy). |
 | `branch` | string | no | `chore/sync-public-repo-docs` | Branch name used for the sync PR. |
 | `pr_label` | string | no | `chore` | Label applied to the opened PR. Skipped silently if the label doesn't exist in the target repo. |
+| `variant` | string | no | `public` | public syncs both files from templates/public-repo. private syncs the work rules alone, cut from the same template. |
 
 ### Secrets
 

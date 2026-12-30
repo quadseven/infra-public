@@ -62,12 +62,16 @@ FULL-TREE MODE (--tree)
 A diff scan only sees what a PR adds, so an identifier that was already in the
 tree when the guard was switched on is never flagged. --tree scans every file
 `git ls-files` reports (plus each path itself, since a file name can carry a
-host name), for a scheduled sweep. Every hit is redacted, shape hits included:
-the log of a sweep is public, and echoing each match would publish a neat
-index of every private identifier left in the repo. The path and line number
-are enough to find it. Binary files (a NUL byte in the first 8 KiB) are
+host name), for a scheduled sweep. Binary files (a NUL byte in the first 8 KiB) are
 skipped and counted. `git ls-files` failing, or listing no files, exits 2: a
 sweep that looked at nothing must not report clean.
+
+WHAT A FINDING SAYS
+-------------------
+A place and a rule, in every mode: the file and line (for a diff, the line in
+the new version), and each rule that line hits. Never the match, and not its
+length: the output lands in a public log, which keeps what an edit takes out of
+the text. A file name that is itself a hit is given by its position instead.
 
 PERSONAL DATA (--personal-data)
 -------------------------------
@@ -86,7 +90,7 @@ model. Two rule kinds serve that, on in every mode:
 
 --personal-data turns the other rules off, so a private repo's own hosts and
 names stay legal there. With --deny-list-ssm it needs at least one household
-term; a list that has none exits 2. Every personal hit is redacted.
+term; a list that has none exits 2.
 
 RELATIONSHIP TO grug's COPY
 ---------------------------
@@ -119,7 +123,7 @@ it must read it the same way:
     while a path or domain fragment still matches mid-path.
   - A deny-list hit is NEVER echoed. The findings print to a PUBLIC Actions
     log; echoing the matched text would republish the protected term there and
-    label it as protected. Only its length and line number are shown.
+    label it as protected. Only its rule and its place are shown.
   - Every run prints how many shape patterns and deny-list terms it loaded, so
     "clean" always says whether the half that matches people was on.
 """
@@ -127,10 +131,13 @@ it must read it the same way:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterable, Iterator
+from operator import itemgetter
 
 # Generic shapes only. Every entry must be safe to read in a public repo, so
 # describe the SHAPE of a private identifier, never an instance of one. Each
@@ -145,7 +152,9 @@ PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         "tailnet-host",
-        r"\b[a-z0-9-]+\.ts\.[a-z0-9-]+\.[a-z]{2,}\b",
+        # RFC 2606 keeps `.invalid` for names that never exist, so a host that
+        # ends there is an example. It has to be the end: `.invalid.com` is not.
+        r"\b[a-z0-9-]+\.ts\.[a-z0-9-]+\.(?!invalid(?![\w-]|\.\w))[a-z]{2,}\b",
         "a tailnet hostname (private overlay network address)",
     ),
     (
@@ -189,7 +198,12 @@ PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         "mac-address",
-        r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b",
+        # A run of exactly 32 bytes is a SHA-256 certificate fingerprint, which
+        # is public. The lookbehind starts at the head of a run, so its later
+        # bytes are not read as an address of their own. Runs of 8 and 20 bytes
+        # stay hits: they can be hardware addresses as well.
+        r"(?<!\b[0-9a-f]{2}:)\b(?!(?:[0-9a-f]{2}:){31}[0-9a-f]{2}\b(?!:[0-9a-f]{2}\b))"
+        r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b",
         "a MAC address (a real device identifier)",
     ),
     (
@@ -378,11 +392,74 @@ ALLOW_MARKERS = (
 )
 
 
+# The rules an example address can be listed for: shapes a made-up value shares
+# with a real one. No list opens any other rule.
+ADDRESS_RULES = ("tailscale-ip", "rfc1918-ip", "mac-address")
+
+
+def parse_example_addresses(raw: str) -> list[str]:
+    """The made-up addresses a repo lists, one a line, each named in full.
+
+    `#` starts a comment. An entry with a mask allows that text and
+    no address inside it. Anything that is not one private address, a range
+    or a pattern above all, is refused with its line number and never echoed:
+    a list that could hold a range would let a real network through.
+    """
+    shapes = [re.compile(shape, re.I) for name, shape, _ in PATTERNS if name in ADDRESS_RULES]
+    entries: list[str] = []
+    for number, line in enumerate(raw.splitlines(), 1):
+        entry = line.split("#", 1)[0].strip().lower()
+        if not entry:
+            continue
+        address, slash, mask = entry.partition("/")
+        known = any(shape.fullmatch(address) for shape in shapes)
+        if known and ":" not in address:
+            try:
+                ipaddress.ip_interface(entry)
+            except ValueError:
+                known = False
+            known = known and (not slash or mask.isdecimal())
+        elif slash:
+            known = False
+        if not known:
+            raise ValueError(f"line {number}")
+        if entry not in entries:
+            entries.append(entry)
+    return entries
+
+
+def without_examples(pattern: str, examples: list[str]) -> str:
+    """`pattern`, except where it would match one of `examples` as a whole.
+
+    The exemption sits inside the pattern, so a second address on the same line
+    is still found. A longer number, one more byte or a mask the entry does not
+    have makes it another address.
+    """
+    if not examples:
+        return pattern
+    listed = "|".join(
+        re.escape(entry) + (r"(?!:[0-9a-f]{2}\b)" if ":" in entry else r"(?!\.\d|/\d)")
+        for entry in examples
+    )
+    return rf"(?!(?:{listed})(?!\w)){pattern}"
+
+
 def build_patterns(
     allow_repo_refs: list[str] | None = None,
+    examples: list[str] | None = None,
 ) -> list[tuple[str, re.Pattern[str], str]]:
     """Compile the generic-shape rules for one run."""
-    rules = [(name, re.compile(pattern, re.I), why) for name, pattern, why in PATTERNS]
+    rules = [
+        (
+            name,
+            re.compile(
+                without_examples(pattern, examples or []) if name in ADDRESS_RULES else pattern,
+                re.I,
+            ),
+            why,
+        )
+        for name, pattern, why in PATTERNS
+    ]
     rules.append(
         (
             "private-issue-ref",
@@ -400,9 +477,8 @@ def build_patterns(
     return rules + PERSONAL_RULES
 
 
-DENY = "deny-list"  # rule name for layer-2 hits; scan() redacts these
+DENY = "deny-list"  # rule name for layer-2 hits
 HOUSEHOLD = "personal-deny-list"  # the same, for a mail or street value
-REDACTED_RULES = (DENY, HOUSEHOLD, PERSONAL, PROVENANCE)
 HOUSEHOLD_TERM = re.compile(r"@|^\d+\s+\S")
 
 
@@ -439,14 +515,118 @@ def deny_rule(term: str) -> re.Pattern[str]:
     return re.compile(lead + re.escape(term) + trail, re.I)
 
 
+TOKEN_RE = re.compile(r"[0-9a-z_]+")
+
+
+class DenyRule(tuple):
+    """A (name, pattern, why) 3-tuple carrying the literal deny-list term."""
+
+    term: str
+
+    def __new__(
+        cls, name: str, pattern: re.Pattern[str], why: str, term: str
+    ) -> DenyRule:
+        self = super().__new__(cls, (name, pattern, why))
+        self.term = term
+        return self
+
+
 def deny_rules(terms: list[str]) -> list[tuple[str, re.Pattern[str], str]]:
     """Compile deny-list terms, telling household values from the rest."""
     return [
-        (HOUSEHOLD, deny_rule(t), "a household mail or street value")
+        DenyRule(HOUSEHOLD, deny_rule(t), "a household mail or street value", t)
         if HOUSEHOLD_TERM.search(t)
-        else (DENY, deny_rule(t), "an explicitly denied term")
+        else DenyRule(DENY, deny_rule(t), "an explicitly denied term", t)
         for t in terms
     ]
+
+
+class _DenyBatch:
+    """Token-indexed batch of contiguous DenyRule entries."""
+
+    __slots__ = ("all_rules", "by_token", "fallback")
+
+    def __init__(
+        self,
+        all_rules: tuple[DenyRule, ...],
+        by_token: dict[str, tuple[tuple[int, DenyRule], ...]],
+        fallback: tuple[tuple[int, DenyRule], ...],
+    ) -> None:
+        self.all_rules = all_rules
+        self.by_token = by_token
+        self.fallback = fallback
+
+    def candidates(self, tokens: set[str]) -> Iterable[DenyRule]:
+        matched = tokens & self.by_token.keys()
+        if not matched:
+            return () if not self.fallback else (rule for _, rule in self.fallback)
+        if not self.fallback and len(matched) == 1:
+            (tok,) = matched
+            return (rule for _, rule in self.by_token[tok])
+        picked = list(self.fallback)
+        for tok in matched:
+            picked.extend(self.by_token[tok])
+        if len(picked) > 1:
+            picked.sort(key=itemgetter(0))
+        return (rule for _, rule in picked)
+
+
+class CompiledRules:
+    """Pre-indexed rule sequence preserving exact original rule order."""
+
+    __slots__ = ("steps", "has_indexed")
+
+    def __init__(self, steps: tuple[_DenyBatch | tuple[tuple, ...], ...]) -> None:
+        self.steps = steps
+        self.has_indexed = any(
+            isinstance(step, _DenyBatch) and bool(step.by_token) for step in steps
+        )
+
+
+def _build_deny_batch(batch: list[DenyRule]) -> _DenyBatch:
+    """Index a contiguous run of DenyRule entries by rarest, longest ASCII token."""
+    indexable: list[tuple[int, DenyRule, set[str]]] = []
+    fallback: list[tuple[int, DenyRule]] = []
+    freq: dict[str, int] = {}
+    for idx, rule in enumerate(batch):
+        tokens = set(TOKEN_RE.findall(rule.term.lower())) if rule.term.isascii() else set()
+        if not tokens:
+            fallback.append((idx, rule))
+            continue
+        indexable.append((idx, rule, tokens))
+        for tok in tokens:
+            freq[tok] = freq.get(tok, 0) + 1
+    buckets: dict[str, list[tuple[int, DenyRule]]] = {}
+    for idx, rule, tokens in indexable:
+        best = min(tokens, key=lambda tok: (freq[tok], -len(tok), tok))
+        buckets.setdefault(best, []).append((idx, rule))
+    by_token = {tok: tuple(entries) for tok, entries in buckets.items()}
+    return _DenyBatch(tuple(batch), by_token, tuple(fallback))
+
+
+def compile_rules(rules) -> CompiledRules:
+    """Group contiguous deny-list rules into token-indexed batches in order."""
+    if isinstance(rules, CompiledRules):
+        return rules
+    steps: list[_DenyBatch | tuple[tuple, ...]] = []
+    plain: list[tuple] = []
+    deny: list[DenyRule] = []
+    for rule in rules:
+        if isinstance(rule, DenyRule):
+            if plain:
+                steps.append(tuple(plain))
+                plain.clear()
+            deny.append(rule)
+        else:
+            if deny:
+                steps.append(_build_deny_batch(deny))
+                deny.clear()
+            plain.append(rule)
+    if plain:
+        steps.append(tuple(plain))
+    if deny:
+        steps.append(_build_deny_batch(deny))
+    return CompiledRules(tuple(steps))
 
 
 def exempt(rule: str, payload: str) -> bool:
@@ -516,73 +696,95 @@ def load_ssm_deny_list(param: str) -> list[tuple[str, re.Pattern[str], str]]:
     return deny_rules(terms)
 
 
-def scan(
-    text: str,
-    rules,
-    *,
-    label: str,
-    diff_mode: bool = False,
-    redact_all: bool = False,
-) -> list[str]:
-    """Scan text for private identifiers.
+# File headers carry paths, a `-` line is a scrub and is never blocked, and so
+# is the OLD name of a renamed file.
+NOT_ADDED = ("+++", "-", "@@", "rename from ", "copy from ")
+HUNK = re.compile(r"@@ -\S+ \+(\d+)")
 
-    `diff_mode` is NOT cosmetic. In a diff, a line starting with `-` is a
-    REMOVAL - i.e. someone scrubbing a leak - and blocking that would make the
-    guard forbid its own remedy. In plain text (an issue or PR body) a leading
-    `-` is a markdown bullet and must be scanned like any other line. The two
-    cannot be told apart by looking, so the caller says which it has.
 
-    `redact_all` hides shape hits too (full-tree mode; see the module doc).
-    """
-    hits: list[str] = []
+def diff_payloads(text: str, rules, label: str) -> Iterator[tuple[str, str]]:
+    """Each part of a diff that adds something, with its place.
+
+    A place is the file and the line in its new version. A file whose own name
+    is a hit is named by its position in the diff instead."""
+    where, new_line, files = label, 0, 0
     # In diff mode the only line boundary is the \n git prefixes each line at.
     # str.splitlines() ALSO splits at \v, \f, \x1c-\x1e, \x85, \u2028 and
     # \u2029 - bytes a `--text` diff of a deleted binary file carries in
     # bulk. Each split cuts a `-`-prefixed line into a continuation without
     # its prefix, the continuation is scanned as added content, and raw
     # binary bytes produce matches wholesale: 1,114 false positives on one
-    # real PR that pruned unused images (2026-12-13). Text mode keeps
-    # splitlines(): there a split point is a line boundary to a reader too,
-    # and no line can lose a diff prefix.
-    for lineno, line in enumerate(text.split("\n") if diff_mode else text.splitlines(), 1):
-        if diff_mode:
-            if line.startswith(("---", "+++")):
-                continue  # file headers carry paths, not content
-            if line.startswith("@@"):
-                continue  # hunk headers carry line numbers and pre-image context, never added content
-            if line.startswith("-"):
-                continue  # a removal is a scrub; never block it
-            if line.startswith(" "):
-                # Unchanged context: `git diff -U0` has none, but a saved
-                # `gh pr diff` (--diff-file) carries three lines around every
-                # hunk. They repeat what the base already holds, so scanning
-                # them blocked any PR that edited next to an existing line.
-                continue
-            if line.startswith(("rename from ", "copy from ")):
-                continue  # the OLD name of a renamed file: also a scrub
-            if line.startswith("diff --git "):
-                # Carries the old AND new path. Renaming a file whose name
-                # leaked must not be blocked by its old name, so only the
-                # new (b/) side is scanned.
-                payload = line.rsplit(" b/", 1)[-1]
-            else:
-                payload = line[1:] if line.startswith("+") else line
+    # real PR that pruned unused images (2026-12-13).
+    for lineno, line in enumerate(text.split("\n"), 1):
+        hunk = HUNK.match(line)
+        if hunk:
+            # A hunk header carries line numbers and pre-image context, never added content.
+            new_line = int(hunk.group(1))
+        elif line.startswith("diff --git "):
+            # Carries the old AND new path. Renaming a file whose name
+            # leaked must not be blocked by its old name, so only the
+            # new (b/) side is scanned.
+            path = line.rsplit(" b/", 1)[-1]
+            new_line, files = 0, files + 1
+            hidden = scan(path, rules, label="")
+            where = f"{label} " + (f"<changed file #{files}, name redacted>" if hidden else path)
+            yield where, path
+        elif new_line and line.startswith("+"):
+            yield f"{where}:{new_line}", line[1:]
+            new_line += 1
+        elif line.startswith(" "):
+            # Unchanged context: `git diff -U0` has none, but a saved
+            # `gh pr diff` (--diff-file) carries three lines around every
+            # hunk. They repeat what the base already holds, so scanning
+            # them blocked any PR that edited next to an existing line.
+            new_line += 1 if new_line else 0
+        elif not line.startswith(NOT_ADDED):
+            yield f"{label}:{lineno}", line.removeprefix("+")
+
+
+def _scan_line(payload: str, compiled: CompiledRules) -> dict[str, str]:
+    """Return {rule_name: why} for every rule `payload` hits, in rule order."""
+    tokens = (
+        set(TOKEN_RE.findall(payload.lower()))
+        if (compiled.has_indexed and payload.isascii())
+        else None
+    )
+    found: dict[str, str] = {}
+    for step in compiled.steps:
+        if isinstance(step, _DenyBatch):
+            candidates = step.candidates(tokens) if tokens is not None else step.all_rules
         else:
-            payload = line
-        for name, rx, why in rules:
-            m = rx.search(payload)
-            if m and not exempt(name, payload):
-                # A layer-2 hit is NEVER echoed: this prints to a PUBLIC
-                # Actions log, and echoing the match would republish the very
-                # term the deny-list exists to keep out. The line number is
-                # enough - the author is looking at their own diff or text.
-                shown = (
-                    f"<redacted, {len(m.group(0))} chars>"
-                    if name in REDACTED_RULES or redact_all
-                    else repr(m.group(0))
-                )
-                hits.append(f"  {label}:{lineno}  [{name}] {shown} - {why}")
-                break
+            candidates = step
+        for name, rx, why in candidates:
+            if rx.search(payload) and not exempt(name, payload):
+                found[name] = why
+    return found
+
+
+def scan(text: str, rules, *, label: str, diff_mode: bool = False) -> list[str]:
+    """Scan text for private identifiers: one finding for each rule a line hits.
+
+    `diff_mode` is NOT cosmetic. In a diff, a line starting with `-` is a
+    REMOVAL - i.e. someone scrubbing a leak - and blocking that would make the
+    guard forbid its own remedy. In plain text (an issue or PR body) a leading
+    `-` is a markdown bullet and must be scanned like any other line. The two
+    cannot be told apart by looking, so the caller says which it has. Text mode
+    keeps splitlines(): there a split point is a line boundary to a reader too,
+    and no line can lose a diff prefix.
+
+    A finding is a place and a rule. The match is NEVER echoed: this prints to a
+    PUBLIC Actions log, which outlives the edit that takes the match out of the
+    text. The author is looking at their own diff or text.
+    """
+    compiled = compile_rules(rules)
+    if diff_mode:
+        parts = diff_payloads(text, compiled, label)
+    else:
+        parts = ((f"{label}:{n}", line) for n, line in enumerate(text.splitlines(), 1))
+    hits: list[str] = []
+    for where, payload in parts:
+        found = _scan_line(payload, compiled)
+        hits += [f"  {where}  [{name}] - {why}" for name, why in found.items()]
     return hits
 
 
@@ -646,6 +848,7 @@ def scan_commits(shas: list[str], rules) -> list[str]:
     a merge itself changed, which plain `show` omits. --text and --no-textconv
     keep gitattributes from turning content into "Binary files differ", so
     no file is skipped."""
+    compiled = compile_rules(rules)
     hits: list[str] = []
     for sha in shas:
         label = sha[:12]
@@ -653,9 +856,9 @@ def scan_commits(shas: list[str], rules) -> list[str]:
             ["show", "-U0", "--format=", "--no-color", "--no-ext-diff", "--text",
              "--no-textconv", "--remerge-diff", sha]
         )
-        hits += scan(patch, rules, label=f"{label} patch", diff_mode=True)
+        hits += scan(patch, compiled, label=f"{label} patch", diff_mode=True)
         message = git_read(["log", "-1", "--format=%B", sha])
-        hits += scan(message, rules, label=f"{label} message")
+        hits += scan(message, compiled, label=f"{label} message")
     return hits
 
 
@@ -739,6 +942,7 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
     symlink is scanned as its target string (what git stores), and a
     submodule (a directory entry) is someone else's tree.
     """
+    compiled = compile_rules(rules)
     hits: list[str] = []
     lines = 0
     binaries = 0
@@ -747,9 +951,9 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
         # finding - that would print the name the redaction hides. It is
         # named by its position in `git ls-files` order instead.
         label = path
-        if scan(path, rules, label=path):
+        if scan(path, compiled, label=path):
             label = f"<tracked file #{index} in git ls-files order, name redacted>"
-            hits += scan(path, rules, label=f"{label} (path)", redact_all=True)
+            hits += scan(path, compiled, label=f"{label} (path)")
         try:
             if os.path.islink(path):
                 data = os.readlink(path).encode("utf-8", "replace")
@@ -766,7 +970,7 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
             continue
         text = data.decode("utf-8", "replace")
         lines += len(text.splitlines())
-        hits += scan(text, rules, label=label, redact_all=True)
+        hits += scan(text, compiled, label=label)
     return hits, lines, binaries
 
 
@@ -792,9 +996,9 @@ def report(hits: list[str], coverage: str, personal_only: bool) -> int:
         "infrastructure and people even when they contain no secret. Describe the\n"
         "shape instead: 'an arm64 node', 'the infrastructure repo', 'a tailnet\n"
         "host'. See templates/public-repo/AGENTS.md for the full rule.\n"
-        "\nA [deny-list] hit is a term with no generic shape - a person, a\n"
-        "product, a host codename - and its text is deliberately NOT echoed\n"
-        "here. Open the line above in your own diff to see it.\n"
+        "\nNo match is shown here, because this log is public. Open the line above\n"
+        "in your own diff or text. A [deny-list] hit is a term with no generic\n"
+        "shape: a person, a product, a host codename.\n"
         "\nIf a hit is genuinely fine, add the marker 'leak-guard-allow' to that\n"
         "line - deliberately noisy, so the exemption is visible in review.",
         file=sys.stderr,
@@ -802,7 +1006,8 @@ def report(hits: list[str], coverage: str, personal_only: bool) -> int:
     return 1
 
 
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for the leak scanner."""
     ap = argparse.ArgumentParser()
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--staged", action="store_true", help="scan the staged diff")
@@ -821,7 +1026,7 @@ def main() -> int:
     src.add_argument(
         "--tree",
         action="store_true",
-        help="scan every tracked file and path (scheduled sweep; all hits redacted)",
+        help="scan every tracked file and path (scheduled sweep)",
     )
     ap.add_argument("--deny-list-ssm", help="SSM param holding extra terms")
     ap.add_argument(
@@ -835,6 +1040,12 @@ def main() -> int:
         "GITHUB_REPOSITORY is added as `<owner>/<name>`",
     )
     ap.add_argument(
+        "--example-addresses",
+        metavar="FILE",
+        help="made-up private addresses this repo uses in tests and examples, "
+        "one a line, each named in full; a range or a pattern is refused",
+    )
+    ap.add_argument(
         "--require-changes",
         action="store_true",
         help="with --diff/--staged/--pre-push: exit 2 if nothing is there, so a "
@@ -845,12 +1056,35 @@ def main() -> int:
         action="store_true",
         help="check personal mail and street addresses only, for a private repo",
     )
-    args = ap.parse_args()
+    return ap.parse_args(argv)
 
+
+def _load_rules(
+    args: argparse.Namespace,
+) -> tuple[list[tuple[str, re.Pattern[str], str]], str] | None:
+    """Assemble active scan rules and the coverage summary string.
+
+    Returns None (after printing a fatal error to stderr) when --personal-data
+    is combined with a deny-list containing no household terms, or when the
+    list of example addresses cannot be read.
+    """
+    examples: list[str] = []
+    if args.example_addresses:
+        try:
+            with open(args.example_addresses, encoding="utf-8") as fh:
+                examples = parse_example_addresses(fh.read())
+        except (OSError, ValueError) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) else str(exc)
+            print(
+                f"FATAL: the list of example addresses is not usable ({reason}); "
+                "each line has to hold one private address, named in full",
+                file=sys.stderr,
+            )
+            return None
     rules = (
         list(PERSONAL_RULES)
         if args.personal_data
-        else build_patterns(args.allow_repo_ref + actions_repository())
+        else build_patterns(args.allow_repo_ref + actions_repository(), examples)
     )
     n_shapes = len(rules)
     n_deny = 0
@@ -866,7 +1100,7 @@ def main() -> int:
                     "term; refusing to run with that layer inert",
                     file=sys.stderr,
                 )
-                return 2
+                return None
         n_deny = len(deny)
         # Household rules first: a line a shape would also hit reports the
         # rule no marker can waive.
@@ -881,56 +1115,73 @@ def main() -> int:
         else f"{n_shapes} shape patterns, deny-list not configured "
         "(names and products are not being checked)"
     )
+    if examples:
+        coverage += f", {len(examples)} example addresses allowed"
+    return rules, coverage
 
-    if args.tree:
-        paths = tree_files()
-        hits, n_lines, n_bin = scan_tree(paths, rules)
-        scanned = (
-            f"{len(paths)} tracked files, {n_lines} lines scanned, "
-            f"{n_bin} binary files skipped"
-        )
-        if not hits:
-            print(f"leak guard: clean ({coverage}, {scanned})")
-            return 0
+
+def _run_tree_mode(rules, coverage: str) -> int:
+    """Scan all git-tracked files and paths and report the result."""
+    paths = tree_files()
+    hits, n_lines, n_bin = scan_tree(paths, rules)
+    scanned = (
+        f"{len(paths)} tracked files, {n_lines} lines scanned, "
+        f"{n_bin} binary files skipped"
+    )
+    if not hits:
+        print(f"leak guard: clean ({coverage}, {scanned})")
+        return 0
+    print(
+        f"BLOCKED: {len(hits)} private infrastructure identifier(s) in the "
+        f"tree ({coverage}, {scanned}). Matches are not shown; open each "
+        "path:line below in the repo.\n",
+        file=sys.stderr,
+    )
+    for h in hits:
+        print(h, file=sys.stderr)
+    return 1
+
+
+def _run_pre_push_mode(args: argparse.Namespace, rules, coverage: str) -> int:
+    """Scan commits introduced by a git pre-push hook stdin payload."""
+    shas = pre_push_commits(sys.stdin.read())
+    if args.require_changes and not shas:
         print(
-            f"BLOCKED: {len(hits)} private infrastructure identifier(s) in the "
-            f"tree ({coverage}, {scanned}). Matches are redacted; open each "
-            "path:line below in the repo.\n",
+            "FATAL: --require-changes was set but the push adds nothing",
             file=sys.stderr,
         )
-        for h in hits:
-            print(h, file=sys.stderr)
-        return 1
+        return 2
+    hits = scan_commits(shas, rules)
+    if not hits:
+        print(f"leak guard: clean ({coverage}, {len(shas)} commits scanned)")
+        return 0
+    return report(hits, coverage, args.personal_data)
 
-    if args.pre_push:
-        shas = pre_push_commits(sys.stdin.read())
-        if args.require_changes and not shas:
-            print("FATAL: --require-changes was set but the push adds nothing", file=sys.stderr)
-            return 2
-        hits = scan_commits(shas, rules)
-        if not hits:
-            print(f"leak guard: clean ({coverage}, {len(shas)} commits scanned)")
-            return 0
-        return report(hits, coverage, args.personal_data)
 
+def _load_input_text(args: argparse.Namespace) -> tuple[str, str] | None:
+    """Load the text and label for --staged, --diff, --text-file, or --diff-file."""
     if args.staged:
-        text = git_diff(["--cached"])
-        label = "staged"
-    elif args.diff:
-        text = git_diff([args.diff])
-        label = args.diff
-    else:
-        label = args.text_file or args.diff_file
-        try:
-            # newline="" keeps a saved diff's \r bytes raw: a text read would
-            # translate them into line breaks git never emitted, and diff
-            # mode would scan the prefix-less continuations.
-            with open(label, encoding="utf-8", errors="replace", newline="") as fh:
-                text = fh.read()
-        except OSError as exc:
-            print(f"FATAL: could not read {label}: {exc}", file=sys.stderr)
-            return 2
+        return git_diff(["--cached"]), "staged"
+    if args.diff:
+        return git_diff([args.diff]), args.diff
+    label = args.text_file or args.diff_file
+    try:
+        # newline="" keeps a saved diff's \r bytes raw: a text read would
+        # translate them into line breaks git never emitted, and diff
+        # mode would scan the prefix-less continuations.
+        with open(label, encoding="utf-8", errors="replace", newline="") as fh:
+            return fh.read(), label
+    except OSError as exc:
+        print(f"FATAL: could not read {label}: {exc}", file=sys.stderr)
+        return None
 
+
+def _run_text_or_diff_mode(args: argparse.Namespace, rules, coverage: str) -> int:
+    """Scan a staged diff, git diff range, saved diff, or plain text file."""
+    loaded = _load_input_text(args)
+    if loaded is None:
+        return 2
+    text, label = loaded
     if args.require_changes and not text.strip():
         print(
             "FATAL: --require-changes was set but the diff is empty - the "
@@ -950,6 +1201,19 @@ def main() -> int:
         return 0
 
     return report(hits, coverage, args.personal_data)
+
+
+def main() -> int:
+    args = _parse_args()
+    loaded = _load_rules(args)
+    if loaded is None:
+        return 2
+    rules, coverage = loaded
+    if args.tree:
+        return _run_tree_mode(rules, coverage)
+    if args.pre_push:
+        return _run_pre_push_mode(args, rules, coverage)
+    return _run_text_or_diff_mode(args, rules, coverage)
 
 
 if __name__ == "__main__":

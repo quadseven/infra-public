@@ -25,7 +25,9 @@ name: _reusable · ticket evidence
 # collect, prove and settle jobs run each recorded command once with a
 # workflow token at read scopes, handed to gh proofs only, and no repository secret: exit 0 ticks the box with the end of the
 # output quoted and closes the ticket when it was the last box; a failure
-# comments the output once and leaves the ticket open. Commands are read only
+# comments the output once and leaves the ticket open. A command must be able to
+# fail: a plain read or list ends with 0 whatever it finds, so it is refused
+# unless its --jq filter calls `error` when the box is not true. Commands are read only
 # from the workflow identity's comments, never from the editable ticket body.
 #
 # The prove job brings its own tools: Node from the script action, and a pinned
@@ -193,11 +195,14 @@ jobs:
               // A comment source is its own record; it gets a reply only when
               // something it quoted did not tick, or when it left a proof to
               // run, which only a workflow-identity comment may record.
-              if (postComment || result.refused.length || result.pending.length) {
-                await github.rest.issues.createComment({
-                  owner, repo, issue_number: g.number,
-                  body: E.evidenceComment({ source, result, decision, kind, state: issue.state }),
+              if (postComment ? E.hasNews(result, decision) : result.refused.length || result.pending.length) {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner, repo, issue_number: g.number, per_page: 100,
                 });
+                const { id, body } = E.livingComment(comments, E.WORKFLOW_LOGIN,
+                  E.evidenceComment({ source, result, decision, kind, state: issue.state }));
+                if (id) await github.rest.issues.updateComment({ owner, repo, comment_id: id, body });
+                else await github.rest.issues.createComment({ owner, repo, issue_number: g.number, body });
               }
               if (result.pending.length && !(issue.labels || []).some((l) => l.name === E.PROOF_LABEL)) {
                 await github.rest.issues.addLabels({ owner, repo, issue_number: g.number, labels: [E.PROOF_LABEL] });
@@ -383,10 +388,10 @@ jobs:
                 openSubIssues: Math.max(0, (summary.total || 0) - (summary.completed || 0)),
               });
               if (result.ticked.length) {
-                await github.rest.issues.createComment({
-                  owner, repo, issue_number: number,
-                  body: E.evidenceComment({ source, result: { ...result, pending: [] }, decision, kind }),
-                });
+                const { id, body } = E.livingComment(comments, E.WORKFLOW_LOGIN,
+                  E.evidenceComment({ source, result: { ...result, pending: [] }, decision, kind }));
+                if (id) await github.rest.issues.updateComment({ owner, repo, comment_id: id, body });
+                else await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
               }
               if (failed.length) {
                 const body = E.failureComment(failed, source);
