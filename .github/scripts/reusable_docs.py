@@ -298,7 +298,7 @@ HEADER = [
         "      script-ref: <commit-sha>",
         "```",
         "",
-        "Keep the shared block above the marker in both files. Repo-specific outline headings are warnings. If present, `GEMINI.md` is a single `@AGENTS.md` pointer. A private repo passes `variant: private` here and to `sync.public-repo-docs.yml`, and carries the work rules alone.",
+        "Keep the shared block above the marker in both files. Repo-specific outline headings are required. If present, `GEMINI.md` is a single `@AGENTS.md` pointer. A private repo passes `variant: private` here and to `sync.public-repo-docs.yml`, and carries the work rules alone.",
         "",
         "| Workflow | Run on PRs by | Tested by |",
         "| --- | --- | --- |",

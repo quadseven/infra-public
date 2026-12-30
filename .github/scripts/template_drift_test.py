@@ -61,8 +61,8 @@ class TemplateDriftTest(unittest.TestCase):
     def test_missing_outline_heading(self):
         self.agents.write_text(SHARED + OUTLINE.replace("## Layout\n", "~~~\n## Layout\n~~~\n"))
         result = self.check()
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("::warning", result.stdout)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::", result.stdout)
         self.assertIn("Layout", result.stdout)
 
     def test_long_claude(self):

@@ -167,19 +167,23 @@ class Variants(unittest.TestCase):
             capture_output=True, text=True, timeout=30,
         )
 
+    OUTLINE = "## Layout\n\nOurs.\n## Commands\n## Checks\n## Traps\n## Deploy\n## Ownership\n"
+
     def test_a_synced_repo_passes_the_check_of_its_own_variant_only(self):
         for variant, other in (("public", "private"), ("private", "public")):
             for name in ("AGENTS.md", "CLAUDE.md"):
                 (self.target / name).unlink(missing_ok=True)
             done, out = self.stage(variant)
             self.assertEqual((done.returncode, out), (0, "changed=true\n"), done.stdout + done.stderr)
+            agents = self.target / "AGENTS.md"
+            agents.write_text(agents.read_text() + self.OUTLINE)
             passed = self.drift(variant)
             self.assertEqual(passed.returncode, 0, passed.stdout)
             self.assertEqual(self.drift(other).returncode, 1)
             self.assertEqual(self.stage(variant)[1], "changed=false\n")
 
     def test_a_private_sync_keeps_the_repos_own_part(self):
-        own = "## Layout\n\nOurs.\n"
+        own = self.OUTLINE
         (self.target / "AGENTS.md").write_text("# Old hand copy\n" + self.MARKER + own)
         done, out = self.stage("private")
         self.assertEqual((done.returncode, out), (0, "changed=true\n"), done.stdout + done.stderr)
