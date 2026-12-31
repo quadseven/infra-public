@@ -212,6 +212,28 @@ class SyncedTemplatesPassConsumerScans(unittest.TestCase):
                 self.assertNotIn("Hunt Plan skipped", header)
                 self.assertIn("Chief applies the same checks to every author", header)
 
+    def test_later_box_is_a_plain_after_the_merge_line(self) -> None:
+        # A later box is a plain line. An unticked checkbox with Proof fails open-box.
+        for label, path in (
+            ("templates/public-repo/AGENTS.md", ROOT / "templates" / "public-repo" / "AGENTS.md"),
+            ("AGENTS.md", ROOT / "AGENTS.md"),
+        ):
+            with self.subTest(file=label):
+                header = self._synced_header(path)
+                evidence = next(
+                    line for line in header.splitlines() if line.startswith("- `ticket-evidence`:")
+                )
+                completeness = next(
+                    line
+                    for line in header.splitlines()
+                    if line.startswith("- `linked-issue-completeness`:")
+                )
+                self.assertIn("- After the merge:", evidence)
+                self.assertNotIn("- [ ]", evidence)
+                self.assertNotIn("`Proof:`", evidence)
+                self.assertIn("`After the merge:`", completeness)
+                self.assertNotIn("`Proof:`", completeness)
+
     def test_synced_agents_has_no_em_dashes_or_dated_words(self) -> None:
         # Source: issue #251 criterion 3 (no em dashes and no dated words).
         for label, path in (
